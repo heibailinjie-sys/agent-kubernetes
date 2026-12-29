@@ -204,6 +204,9 @@ async function preferences() {
  <label>轮询间隔（秒）<input type="number" min="5" max="300" id="poll" required></label><label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
  <label class="wide"><span id="tokenState">GitHub Token</span><input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限"></label>
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
+ <section class="panel fields"><h2 class="wide">每分钟进度</h2>
+ <label class="check wide"><input type="checkbox" id="show_thought">自动展开 Ctrl+O 并附上最新可见的 Thought 片段</label>
+ <small class="wide">仅用于新建的 Issue 执行会话。最多发送 320 字符到 GitHub，可能包含项目内部信息。关闭后仍汇报工具和终端状态。</small></section>
  <section class="panel fields"><h2 class="wide">独立审查</h2>
  <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
  <label class="check"><input type="checkbox" id="review_in">入站审查 · 执行任务前</label>
@@ -215,7 +218,7 @@ async function preferences() {
  <small class="wide" id="reviewHint"></small></section></div>
  <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
   const fields =
-    "repo tag project agent review_agent authors scope poll review_timeout auto browser review_in review_out prompt_in prompt_out".split(
+    "repo tag project agent review_agent authors scope poll review_timeout auto browser show_thought review_in review_out prompt_in prompt_out".split(
       " ",
     );
   const input = (k: string) => el(k) as HTMLInputElement;

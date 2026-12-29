@@ -8,6 +8,8 @@ import {
   missingForWatch,
   decision,
   progressReport,
+  Activity,
+  visibleActivity,
   toolHeader,
   parseIssue,
   scrub,
@@ -351,16 +353,40 @@ test("progress summarizes new public steps and only safe terminal headers", () =
     toolHeader("   → Read C:\\Users\\name\\README.md")?.detail,
     "Read · README.md",
   );
-  const raw =
-    "旧步骤\n依据：验证 README 标题格式后确认没有一级标题\n工具：Read README.md → 已检查\npassword=hidden\nThought: private";
-  const a = progressReport(1, raw, 1, ["Read · README.md"], ["Read"], "运行中");
-  assert.match(a.text, /没有一级标题/);
-  assert.match(a.text, /已检查/);
-  assert.doesNotMatch(a.text, /hidden|旧步骤|private/);
-  assert.doesNotMatch(
-    progressReport(2, raw, a.offset, [], ["Read"], "运行中").text,
-    /已检查/,
+});
+test("visible CodeAgent activity expands once, respects opt-out, isolates tool and input rows", () => {
+  const a = new Activity();
+  const compact = [" ▸ Thought: brief…    1.1s  [Expand Ctrl+O]"];
+  assert.equal(a.capture(compact, false), false);
+  assert.equal(a.latest, undefined);
+  assert.equal(a.capture(compact, true), true);
+  assert.equal(a.capture(compact, true), false);
+  const lines = [
+    " ▾ ✦ Thought: brief…   [Collapse Ctrl+O]",
+    "   sample status",
+    "   password=hidden",
+    "   ▸ Bash (ls -la)  2.1s  [Collapse Ctrl+O]",
+    "   tool output",
+    " │ > private",
+  ];
+  assert.equal(a.capture(lines, true, 1000), false);
+  const state = new Agent(metadata("worker", 3, "demo", tmpdir()), () => {})
+    .state;
+  Object.assign(state, { actions: a.actions, latest: a.latest });
+  const text = progressReport(1, state, 0, true, 61000);
+  assert.match(text, /sample status/);
+  assert.match(text, /60 秒前/);
+  assert.match(text, /Bash · ls · 2.1s/);
+  assert.doesNotMatch(text, /hidden|tool output|private/);
+  assert.doesNotMatch(progressReport(1, state, 0, false), /sample status/);
+  assert.equal(visibleActivity([" ▸ Read example.py"]), undefined);
+  assert.equal(
+    visibleActivity([" ▸ Thought: " + "a".repeat(400)])?.excerpt.length,
+    320,
   );
+  const b = new Activity();
+  assert.equal(b.capture(lines, true), false);
+  assert.equal(b.capture(compact, true), false);
 });
 test(
   "resumed worker posts only new operations and redacts progress and final with both AI checks off",
@@ -377,10 +403,7 @@ test(
         { seq: 2, detail: "Read · README.md" },
       ],
     });
-    writeFileSync(
-      join(dir, "progress.txt"),
-      "之前\n工具：读取文档完成\npassword=hidden",
-    );
+    worker.state.latest = { text: "读取文档完成", at: Date.now() };
     writeFileSync(join(dir, "final.md"), "AK29-R7\npassword=hidden");
     const b = new Bridge(
       { ...cfg, review_in: false, review_out: false },
@@ -402,7 +425,7 @@ test(
       b.queue.save(3, {
         phase: "active",
         started: Date.now() - 61000,
-        offset: 1,
+
         toolSeq: 1,
         id: worker.meta.id,
         folder: dir,
@@ -415,6 +438,113 @@ test(
       assert.doesNotMatch(messages.join(""), /之前|old.py|hidden/);
     } finally {
       b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  },
+);
+
+for (const stage of ["入站", "进度", "最终答复"])
+  test(stage + "审查异常只报固定通知，不能泄漏内容或递归审查", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-fail-"));
+    const worker = new Agent(metadata("worker", 3, "demo", dir), () => {});
+    Object.assign(worker.state, {
+      phase: "running",
+      latest: { text: "private-progress", at: Date.now() },
+    });
+    const messages: string[] = [];
+    let checks = 0,
+      closed = false;
+    const b = new Bridge(
+      cfg,
+      "",
+      dir,
+      { ...sys, find: () => worker },
+      async (url, opt) => {
+        if (opt?.method === "POST") {
+          const obj = JSON.parse(String(opt.body));
+          messages.push(obj.body);
+          worker.state.phase = "done";
+          return Response.json(obj);
+        }
+        if (opt?.method === "PATCH") {
+          closed = true;
+          return Response.json({ state: "closed" });
+        }
+        return Response.json(
+          String(url).includes("comments")
+            ? messages.map((body) => ({ body }))
+            : issue,
+        );
+      },
+    );
+    try {
+      b.queue.add([], cfg);
+      b.queue.add([issue], cfg);
+      const result = stage === "进度" ? "approved" : "private-result";
+      writeFileSync(join(dir, "final.md"), result);
+      if (stage === "进度")
+        b.queue.save(3, {
+          phase: "active",
+          started: Date.now() - 61000,
+          id: worker.meta.id,
+          folder: dir,
+        });
+      if (stage === "最终答复")
+        b.queue.save(3, { phase: "ready", folder: dir, digest: hash(result) });
+      b.review = async (n, d, t) => {
+        if (++checks === 1) throw Error("private-failure");
+        return t;
+      };
+      await b.execute(3, "v1");
+      assert.match(messages[0], new RegExp(stage + "审查失败"));
+      assert.doesNotMatch(messages.join(""), /private|read README/);
+      assert.equal(closed, stage === "进度");
+      assert.equal(checks, stage === "进度" ? 2 : 1);
+      assert.equal(messages.length, checks);
+      if (stage === "进度") assert.match(messages[1], /approved/);
+      else {
+        assert.equal(
+          b.queue.db.prepare("select status from jobs where n=3").get()?.status,
+          "blocked",
+        );
+        await b.execute(3, "v1");
+        assert.equal(messages.length, 1);
+        assert.equal(checks, 1);
+      }
+    } finally {
+      b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  });
+test(
+  "worker PTY expands folded activity exactly once",
+  { skip: process.platform === "win32", timeout: 12000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-expand-"));
+    const entry = join(dir, "fixture");
+    writeFileSync(
+      entry,
+      `#!/usr/bin/env node
+ process.stdin.setRawMode(true);
+ const draw=t=>process.stdout.write('\\x1b[2J\\x1b[H'+t);
+ draw('│ > Anything I can assist you with?\\r\\n│ (Cycle shift+tab) | test | Agent: Standard');
+ let count=0;
+ process.stdin.on('data',x=>{
+  if(x.includes(13))draw(' ▸ Thought: brief  [Expand Ctrl+O]\\r\\n Running… (1s)\\r\\n Interrupt esc');
+  if(x.includes(15))draw(' ▾ Thought: brief  [Collapse Ctrl+O]\\r\\n   expanded '+(++count)+'\\r\\n Running… (2s)\\r\\n Interrupt esc');
+ });
+ `,
+      { mode: 0o755 },
+    );
+    const w = new Agent(metadata("worker", 3, "fixture", dir), () => {});
+    try {
+      await w.connect(entry);
+      await w.submit("test", AbortSignal.timeout(6000));
+      for (let i = 0; i < 30 && !w.state.latest?.text.includes("expanded"); i++)
+        await sleep(100);
+      assert.equal(w.state.latest?.text, "expanded 1");
+    } finally {
+      w.stop();
       rmSync(dir, { recursive: true });
     }
   },

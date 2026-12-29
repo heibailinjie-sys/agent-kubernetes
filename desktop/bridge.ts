@@ -42,7 +42,8 @@ type Check = {
   id?: string;
   started?: number;
   minute?: number;
-  offset?: number;
+  blocked?: boolean;
+  notice?: string;
   toolSeq?: number;
   digest?: string;
   messages?: string[];
@@ -399,6 +400,37 @@ export class Bridge {
       signal.throwIfAborted();
       return { prompt, title: issue.title };
     };
+    // Static messages only. Never pass the failed text or exception to GitHub.
+    const failed = (stage: "入站" | "最终答复", err: unknown) => {
+      signal.throwIfAborted();
+      log(stage + "审查失败 · " + String(err));
+      const body =
+        stage === "入站"
+          ? "入站审查失败，未执行任务。请检查本地审查记录。"
+          : "最终答复审查失败，未发布答复内容。请检查本地审查记录。";
+      save({
+        phase: "delivery",
+        blocked: true,
+        messages: [
+          body + "\n\n<!-- codeagent:" + cp.run + ":review-failed -->",
+        ],
+      });
+    };
+    const flushNotice = async () => {
+      const body = cp.notice;
+      if (!body) return;
+      await verify();
+      const posts = await this.api(
+        path + "/comments?per_page=100&sort=created&direction=desc",
+      );
+      if (!posts.some((item: any) => item.body === body)) {
+        const sent = await this.api(path + "/comments", "POST", { body });
+        if (sent.body?.replace(/\r\n/g, "\n") !== body)
+          throw new RemoteError("待确认审查通知");
+      }
+      save({ notice: undefined });
+      log("已发布进度审查失败通知");
+    };
     q.mark(n, "desktop");
     try {
       const { prompt, title } = await verify();
@@ -421,20 +453,21 @@ export class Bridge {
         try {
           await this.review(n, "in", prompt, signal);
         } catch (e) {
-          if (!(e instanceof Refused)) throw e;
-          const msg = await this.review(
-            n,
-            "out",
-            "请求不通过。" + e.message,
-            signal,
-          );
-          save({
-            phase: "delivery",
-            refused: true,
-            messages: [msg + "\n\n<!-- codeagent:" + cp.run + ":1/1 -->"],
-          });
+          signal.throwIfAborted();
+          if (e instanceof Refused) {
+            save({
+              phase: "delivery",
+              refused: true,
+              messages: [
+                "入站审查未通过，未执行任务。\n\n<!-- codeagent:" +
+                  cp.run +
+                  ":1/1 -->",
+              ],
+            });
+            log("入站拒绝 · " + e.message);
+          } else failed("入站", e);
         }
-        if (!cp.refused) {
+        if (!cp.refused && !cp.blocked) {
           await verify();
           const folder = join(
             realpathSync(c.project),
@@ -452,7 +485,7 @@ export class Bridge {
           await worker.submit(
             "项目授权范围 " +
               JSON.stringify(c.scope) +
-              "。仅执行授权的项目任务，不访问凭据或无关文件，不直接向 GitHub 发帖。开始时立即向输出目录的 progress.txt 写一行「计划：目标和方法」。每个关键步骤后追加公开工作摘要，每行一条，如「依据：已验证的现象和选择理由」「工具：Read README.md → 未找到一级标题」「下一步：检查标题格式」。记录实际工具名、项目相对路径或命令用途、简短结果与阻塞原因，不含内部推理、原始命令参数、日志或凭据。结束前将完整最终回答原文用 UTF-8 写入 final.md，聊天最终答复与文件一致。不要提交这些文件。输出目录 " +
+              "。仅执行授权的项目任务，不访问凭据或无关文件，不直接向 GitHub 发帖。结束前将完整最终回答原文用 UTF-8 写入 final.md，聊天最终答复与文件一致。不要提交此文件。输出目录 " +
               JSON.stringify(folder) +
               "。任务 JSON " +
               JSON.stringify(prompt),
@@ -503,28 +536,38 @@ export class Bridge {
           if (observed && minute > Math.max(cp.minute || 0, last) && !report) {
             last = minute;
             const actions = worker.state.actions || [];
-            const { text: summary, offset } = progressReport(
+            const summary = progressReport(
               minute,
-              read(cp.folder!, "progress.txt"),
-              cp.offset || 0,
-              actions
-                .filter((a) => a.seq > (cp.toolSeq || 0))
-                .map((a) => a.detail),
-              worker.state.tools,
-              [
-                worker.state.label,
-                worker.state.runtime,
-                worker.state.context && "上下文 " + worker.state.context,
-              ]
-                .filter(Boolean)
-                .join(" · "),
+              worker.state,
+              cp.toolSeq || 0,
+              c.show_thought,
             );
             save({ minute });
             report = (async () => {
-              const body = await this.review(n, "out", scrub(summary), signal);
+              await flushNotice();
+              let body: string;
+              try {
+                body = await this.review(n, "out", summary, signal);
+              } catch (e) {
+                signal.throwIfAborted();
+                log("进度审查失败 · " + String(e));
+                save({
+                  notice:
+                    "第 " +
+                    minute +
+                    " 分钟进度审查失败，本轮内容未发布，任务继续。\n\n<!-- codeagent:" +
+                    cp.run +
+                    ":progress-failed-" +
+                    minute +
+                    " -->",
+                  toolSeq: actions.at(-1)?.seq ?? cp.toolSeq,
+                });
+                await flushNotice();
+                return;
+              }
               await verify();
               await this.api(path + "/comments", "POST", { body });
-              save({ offset, toolSeq: actions.at(-1)?.seq ?? cp.toolSeq });
+              save({ toolSeq: actions.at(-1)?.seq ?? cp.toolSeq });
               log("已发布进度");
             })()
               .catch((e) => log("进度未发送 " + String(e)))
@@ -534,6 +577,7 @@ export class Bridge {
           }
         }
       }
+      await flushNotice();
       if (cp.phase === "ready") {
         const result = read(cp.folder!, "final.md");
         if (hash(result) !== cp.digest) throw Error("结果发生变化，停止发送");
@@ -544,7 +588,13 @@ export class Bridge {
             (parts.length > 1
               ? "**最终答复 " + (i + 1) + "/" + parts.length + "**\n\n"
               : "") + parts[i];
-          const approved = await this.review(n, "out", part, signal);
+          let approved: string;
+          try {
+            approved = await this.review(n, "out", part, signal);
+          } catch (e) {
+            failed("最终答复", e);
+            break;
+          }
           messages.push(
             approved +
               "\n\n<!-- codeagent:" +
@@ -556,7 +606,7 @@ export class Bridge {
               " -->",
           );
         }
-        save({ phase: "delivery", messages });
+        if (!cp.blocked) save({ phase: "delivery", messages });
       }
       if (!cp.messages?.length) throw Error("未找到待发送答复");
       const seen = new Set<string>();
@@ -573,6 +623,11 @@ export class Bridge {
           throw new RemoteError("待确认回帖");
       }
       await verify();
+      if (cp.blocked) {
+        q.mark(n, "blocked");
+        log("已通知审查失败，Issue 保持打开，等待人工处理");
+        return;
+      }
       closing = true;
       save({ phase: "closing" });
       const response = await this.api(path, "PATCH", {

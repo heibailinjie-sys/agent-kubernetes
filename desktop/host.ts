@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { spawn } from "node-pty";
 import { join, extname, isAbsolute } from "node:path";
 import { existsSync } from "node:fs";
-import { identify, Meta, toolHeader } from "./core";
+import { identify, Meta, toolHeader, Activity } from "./core";
 
 function command(input: string) {
   if (process.platform !== "win32")
@@ -85,9 +85,8 @@ async function start() {
     pending = false;
   const changes: string[] = [],
     tools = new Set<string>();
-  const actions: { seq: number; detail: string }[] = [];
-  let seq = 0,
-    visible = new Set<string>();
+  const activity = new Activity();
+  let dispatched = false;
   function send(packet: any) {
     if (conn?.writable) conn.write(JSON.stringify(packet) + "\n");
   }
@@ -117,18 +116,31 @@ async function start() {
     }
     if (next.phase === "running") {
       pending = false;
-      const current = new Set<string>();
-      for (const l of lines) {
+      // Slice xterm cells, not JS string indices (wide CJK characters).
+      const edge = lines
+        .map((l) => l.match(/^ *╭─{12,}╮/)?.[0].length)
+        .findLast(Boolean);
+      const conversation = lines.map((l, i) =>
+        edge
+          ? (term.buffer.active
+              .getLine(term.buffer.active.baseY + i)
+              ?.translateToString(true, 0, edge) ?? "")
+          : l,
+      );
+      for (const l of conversation) {
         const tool = toolHeader(l);
-        if (!tool) continue;
-        tools.add(tool.name);
-        if (!manual && !visible.has(tool.detail) && !current.has(tool.detail)) {
-          actions.push({ seq: ++seq, detail: tool.detail });
-          if (actions.length > 40) actions.shift();
-        }
-        current.add(tool.detail);
+        if (tool) tools.add(tool.name);
       }
-      visible = current;
+      if (
+        meta.role === "worker" &&
+        dispatched &&
+        !manual &&
+        !busy &&
+        activity.capture(conversation, meta.showThought !== false)
+      ) {
+        p.write("\x0f");
+        change("已发送 Ctrl+O 展开详情");
+      }
     }
     info = next;
   }
@@ -140,7 +152,8 @@ async function start() {
         manual,
         pid: p.pid,
         tools: [...tools],
-        actions,
+        actions: activity.actions,
+        latest: activity.latest,
         changes,
         cols: term.cols,
         rows: term.rows,
@@ -215,6 +228,7 @@ async function start() {
       busy = true;
       p.write("\x1b[200~" + m.text + "\x1b[201~");
       setTimeout(() => {
+        dispatched = true;
         p.write("\r");
         busy = false;
       }, 140);

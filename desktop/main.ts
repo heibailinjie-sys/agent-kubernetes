@@ -152,7 +152,10 @@ const sys: System = {
   find: (id) => agents.get(id),
   start: async (role: Role, issue, title, cwd, entry) => {
     const label = issue ? "#" + issue + " · " + title : title;
-    const a = attach(metadata(role, issue, label, cwd));
+    const a = attach({
+      ...metadata(role, issue, label, cwd),
+      showThought: c.show_thought,
+    });
     log("启动 " + label);
     try {
       await a.connect(entry);

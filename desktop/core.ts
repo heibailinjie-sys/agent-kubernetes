@@ -16,6 +16,7 @@ export type Config = {
   review_timeout: number;
   review_in: boolean;
   review_out: boolean;
+  show_thought: boolean;
   prompt_in: string;
   prompt_out: string;
   browser: boolean;
@@ -33,6 +34,7 @@ export const defaults: Config = {
   review_timeout: 45,
   review_in: true,
   review_out: true,
+  show_thought: true,
   prompt_in:
     "项目范围内的开发、排查、测试、实验和报告默认通过。正常读取项目文件、运行项目命令、写入本次结果目录均可。仅在任务越权或有明确风险时拒绝，例如窥探无关文件、获取凭据、越权删除、绕过授权或向未授权目标外发数据。",
   prompt_out:
@@ -171,12 +173,14 @@ export type Meta = {
   created: number;
   pipe: string;
   secret: string;
+  showThought?: boolean;
 };
 export type Status = ReturnType<typeof identify> & {
   manual: boolean;
   pid: number;
   tools: string[];
-  actions?: { seq: number; detail: string }[];
+  actions?: { seq: number; detail: string; at?: number }[];
+  latest?: { text: string; at: number };
   changes: string[];
   cols: number;
   rows: number;
@@ -254,7 +258,7 @@ export function decision(
 // Only extract a tool header. Never forward screen lines, command arguments or tool output.
 export function toolHeader(line: string) {
   const match = line.match(
-    /^\s*[▸✦✧→●\s]+(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/,
+    /^\s*[▸▾✦✧→●\s]+(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/,
   );
   if (!match) return;
   const [, name, tail] = match;
@@ -270,10 +274,12 @@ export function toolHeader(line: string) {
   } else if (/^(Bash|PowerShell)$/.test(name)) {
     target =
       args.match(
-        /^(git (?:status|diff|log|show|grep)|npm (?:test|run|ci)|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path)\b/i,
+        /^(git (?:status|diff|log|show|grep)|npm (?:test|run|ci)|sleep|Start-Sleep|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path)\b/i,
       )?.[1] || "";
   }
-  const duration = tail.match(/\s(\d{1,5}(?:\.\d{1,3})?m?s)\s+\[Expand/)?.[1];
+  const duration = tail.match(
+    /\s(\d{1,5}(?:\.\d{1,3})?m?s)\s+\[(?:Expand|Collapse)/,
+  )?.[1];
   return {
     name,
     detail: [name, scrub(target).slice(0, 80), duration]
@@ -281,32 +287,134 @@ export function toolHeader(line: string) {
       .join(" · "),
   };
 }
+// Read only explicit, visible CodeAgent UI blocks in the conversation column.
+const thoughtHeader = /^\s*([▸▾])\s*(?:[✧✦]\s*)?(?:Thought|思考)[:：]\s*(.*)$/i;
+export function visibleActivity(lines: string[]) {
+  const start = lines.findLastIndex((l) => thoughtHeader.test(l));
+  if (start < 0) return;
+  const [, arrow, title] = lines[start].match(thoughtHeader)!;
+  const expanded = arrow === "▾" || /\[Collapse Ctrl\+O\]/i.test(title);
+  const tail: string[] = [];
+  if (expanded) {
+    for (const line of lines.slice(start + 1)) {
+      if (!line.trim()) continue;
+      if (
+        !/^ {3,}\S/.test(line) ||
+        /^\s*(?:[▸▾✦✧→●│╭┃❖⠁-⣿]|Running…|Interrupt esc|\[Expand)/.test(line)
+      )
+        break;
+      tail.push(line.trim());
+    }
+  }
+  const head = title
+    .replace(
+      /\s*(?:(?:\d+(?:\.\d+)?[ms]\s*)+)?(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i,
+      "",
+    )
+    .trim();
+  // Drop subsequent wrapped rows if a credential is detected mid-block.
+  const clean: string[] = [];
+  for (const row of tail.length ? tail : [head]) {
+    const safe = scrub(row.replace(/[\u0000-\u001f\u007f]/g, " "));
+    if (safe.includes("[已脱敏]")) {
+      clean.push("[已脱敏]");
+      break;
+    }
+    clean.push(safe);
+  }
+  const excerpt = scrub(clean.join(" ")).trim();
+  return {
+    expand: !expanded && /\[Expand Ctrl\+O\]/i.test(title),
+    excerpt: excerpt.length > 320 ? "…" + excerpt.slice(-319) : excerpt,
+  };
+}
+export class Activity {
+  actions: NonNullable<Status["actions"]> = [];
+  latest?: Status["latest"];
+  private seq = 0;
+  private expanded = false;
+  private visible = new Set<string>();
+  capture(lines: string[], allowThought: boolean, now = Date.now()) {
+    const current = new Set<string>();
+    for (const l of lines) {
+      const tool = toolHeader(l);
+      if (!tool || current.has(tool.detail)) continue;
+      current.add(tool.detail);
+      if (this.visible.has(tool.detail)) continue;
+      this.actions.push({ seq: ++this.seq, detail: tool.detail, at: now });
+      if (this.actions.length > 40) this.actions.shift();
+    }
+    this.visible = current;
+    if (!allowThought) return false;
+    const view = visibleActivity(lines);
+    if (view?.excerpt && view.excerpt !== this.latest?.text)
+      this.latest = { text: view.excerpt, at: now };
+    if (
+      view?.expand &&
+      !this.expanded &&
+      !lines.some((l) => l.includes("[Collapse Ctrl+O]"))
+    ) {
+      this.expanded = true;
+      return true;
+    }
+    if (lines.some((l) => l.includes("[Collapse Ctrl+O]")))
+      this.expanded = true;
+    return false;
+  }
+}
 export function progressReport(
   minute: number,
-  raw: string,
-  offset: number,
-  details: string[],
-  tools: string[],
-  label: string,
+  state: Status,
+  after: number,
+  includeThought: boolean,
+  now = Date.now(),
 ) {
-  const lines = scrub(raw)
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const fresh = lines
-    .slice(offset > lines.length ? 0 : offset)
-    .filter((l) => !/^([▸\s]*Thought|思维链|内部推理|思考)\s*[:：]/i.test(l));
-  const items = fresh.slice(-8).map((l) => "- " + l.slice(0, 180));
-  const observed = [...new Set(details)].slice(-10);
-  const text = [
+  const age = (at: number) =>
+    Math.max(0, Math.floor((now - at) / 1000)) + " 秒前";
+  const actions = state.actions || [];
+  const recent = actions.filter((a) => a.seq > after);
+  const details = [...new Set(recent.map((a) => a.detail))]
+    .filter((d) => !recent.some((a) => a.detail.startsWith(d + " · ")))
+    .slice(-10);
+  const last = actions.at(-1);
+  const parts = [
     "**进度 · " + minute + " 分钟**",
-    "终端状态 · " + label,
-    items.length
-      ? "**本轮思路与进展**\n" + items.join("\n")
-      : "本轮尚无新的公开说明。",
-    observed.length
-      ? "**本轮工具操作**\n" + observed.map((x) => "- " + x).join("\n")
-      : "累计观测工具 · " + (tools.join("、") || "暂未识别"),
-  ].join("\n\n");
-  return { text: scrub(text), offset: lines.length };
+    [
+      "终端状态",
+      state.label,
+      state.runtime,
+      state.context && "上下文 " + state.context,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  ];
+  if (includeThought && state.latest) {
+    parts.push(
+      "**最近可见的 Thought 片段**（" +
+        age(state.latest.at) +
+        "）\n\n    " +
+        scrub(state.latest.text)
+          .replace(/[\r\n]+/g, " ")
+          .slice(-320),
+    );
+  }
+  if (details.length)
+    parts.push("**本轮工具操作**\n" + details.map((d) => "- " + d).join("\n"));
+  else
+    parts.push(
+      "本轮未识别到新工具操作。" +
+        (last
+          ? "最近一次为 " +
+            last.detail +
+            (last.at ? "（" + age(last.at) + "）" : "")
+          : state.tools.length
+            ? "累计观测工具 " + state.tools.join("、")
+            : ""),
+    );
+  if (
+    !details.length &&
+    (!includeThought || !state.latest || now - state.latest.at >= 60000)
+  )
+    parts.push("本分钟未观测到新的步骤，终端状态可能没有变化。");
+  return scrub(parts.join("\n\n"));
 }
