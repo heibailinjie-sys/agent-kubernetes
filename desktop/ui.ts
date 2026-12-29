@@ -79,7 +79,7 @@ function events(items: string[]) {
     .join("");
 }
 function home() {
-  content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div><button class="push bare" id="test">本地联调</button><button class="bare" id="settings">${icon("gear")} 设置</button><button class="primary" id="create">${icon("plus")} 新建会话</button></header>
+  content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div><button class="push bare" id="skill" disabled>导出 Skill</button><button class="bare" id="settings">${icon("gear")} 设置</button><button class="primary" id="create">${icon("plus")} 新建会话</button></header>
  <div class="content"><section class="panel source row"><div class="sq">${icon("repo", 22)}</div><div class="slim"><h2 id="repo" class="cut"></h2><small id="path" class="cut"></small></div><span id="listener" class="pill push"></span><button id="listen">开始监听</button></section>
  <div id="missing" role="status"></div><div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
@@ -89,14 +89,8 @@ function home() {
     last: any;
   const prefs = () => req("open", "settings");
   el("settings").onclick = prefs;
-  el("test").onclick = () => {
-    if (!last?.project) return prefs();
-    if (
-      confirm(
-        "调用实际 CodeAgent 阅读项目 README，按已保存的审查设置执行。只在本地预览回帖，不连接 GitHub。",
-      )
-    )
-      req("test");
+  el("skill").onclick = async () => {
+    if (await req("skill")) toast("已导出 SKILL.md，请核对授权范围后再分享");
   };
   el("listen").onclick = () =>
     last && (last.watch || !last.missing.length) ? req("listen") : prefs();
@@ -126,8 +120,11 @@ function home() {
   };
   function render(d: any) {
     if (!d) return;
-    (el("test") as HTMLButtonElement).disabled = d.testing || d.watch;
-    el("test").textContent = d.testing ? "联调中…" : "本地联调";
+    (el("skill") as HTMLButtonElement).disabled = !d.canExport;
+    el("skill").title = d.canExport
+      ? "导出当前配置对应的协作指南"
+      : "监听成功后可导出";
+    el("listener").title = d.canExport ? "在线 Issue #" + d.onlineIssue : "";
     el("repo").textContent = d.repo
       ? d.repo + "   " + d.tag
       : "尚未配置 GitHub 仓库";

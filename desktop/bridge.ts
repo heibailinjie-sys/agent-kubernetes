@@ -7,6 +7,7 @@ import {
   realpathSync,
   existsSync,
 } from "node:fs";
+import { Presence, skillText, controlCommand } from "./collaboration";
 import { Agent } from "./agents";
 import {
   Config,
@@ -42,6 +43,9 @@ type Check = {
   id?: string;
   started?: number;
   minute?: number;
+  controlId?: number;
+  paused?: boolean;
+  controlNotice?: string;
   blocked?: boolean;
   notice?: string;
   toolSeq?: number;
@@ -159,6 +163,26 @@ function read(folder: string, name: string) {
 }
 export class Bridge {
   queue: Queue;
+  presence: Presence;
+  get connected() {
+    return (
+      this.listening &&
+      !this.stopping &&
+      !this.exit &&
+      this.message === "已连接" &&
+      this.presence.fresh
+    );
+  }
+  get canExport() {
+    return this.connected;
+  }
+  exportSkill() {
+    if (!this.canExport) throw Error("监听尚未就绪");
+    const result = skillText(this.cfg, this.presence);
+    if (this.token.length >= 8 && result.includes(this.token))
+      throw Error("请先移除配置中的凭据");
+    return result;
+  }
   listening = false;
   active = 0;
   message = "尚未连接";
@@ -174,6 +198,7 @@ export class Bridge {
     public sys: System,
     private http: typeof fetch = fetch,
   ) {
+    this.presence = new Presence(cfg, (p, m, b) => this.api(p, m, b));
     this.queue = new Queue(
       join(home, cfg.repo.replace("/", "@"), cfg.tag),
       sys,
@@ -185,7 +210,9 @@ export class Bridge {
     let r: Response;
     try {
       r = await this.http(
-        "https://api.github.com/repos/" + this.cfg.repo + "/issues" + path,
+        path === "/user"
+          ? "https://api.github.com/user"
+          : "https://api.github.com/repos/" + this.cfg.repo + "/issues" + path,
         {
           method,
           redirect: "error",
@@ -246,6 +273,10 @@ export class Bridge {
         break;
     }
     this.queue.add(rows, this.cfg);
+    if (this.stopping || this.exit) return;
+    const first = !this.presence.number;
+    await this.presence.online();
+    if (first) this.sys.log("在线 Issue #" + this.presence.number);
     this.message = "已连接";
   }
   start() {
@@ -253,17 +284,29 @@ export class Bridge {
     this.listening = true;
     this.loop = this.run()
       .catch((e) => this.sys.log(String(e)))
-      .finally(() => {
+      .finally(async () => {
+        await this.offline();
         this.listening = false;
         this.loop = undefined;
-        this.queue.db.close();
+        if (!this.exit || !this.active) this.queue.db.close();
       });
+  }
+  private leaving?: Promise<void>;
+  private offline() {
+    return (this.leaving ??= this.presence
+      .offline()
+      .catch((e) =>
+        this.sys.log("在线 Issue 关闭失败，心跳将过期 " + String(e)),
+      ));
   }
   stop() {
     this.stopping = true;
+    void this.offline();
   }
   shutdown() {
     this.exit = true;
+    this.stopping = true;
+    return this.offline();
   }
   private async run() {
     let job: Promise<void> | undefined;
@@ -279,7 +322,7 @@ export class Bridge {
         }
         this.nextTime = Date.now() + this.cfg.poll * 1000;
       }
-      if (!job && !this.stopping && !this.exit) {
+      if (!job && this.connected) {
         const row = this.queue.next();
         if (row) {
           this.active = row.n;
@@ -378,8 +421,11 @@ export class Bridge {
       guard: NodeJS.Timeout | undefined,
       checking = false,
       closing = false;
+    let commentCount = 0,
+      author = "";
     const verify = async () => {
       signal.throwIfAborted();
+      if (this.exit) throw Error("正在退出");
       const issue = await this.api(path);
       if (issue.state === "closed") throw new Closed();
       const prompt = parseIssue(issue, c);
@@ -398,11 +444,27 @@ export class Bridge {
         throw Error("排队后 Issue 已被修改");
       if (!cp.sig) save({ sig, run: uid() });
       signal.throwIfAborted();
+      commentCount = issue.comments || 0;
+      author = issue.user.login;
       return { prompt, title: issue.title };
+    };
+    const readControls = async () => {
+      const commands = [];
+      for (let p = Math.ceil(commentCount / 100); p > 0; p--) {
+        const page = await this.api(path + "/comments?per_page=100&page=" + p);
+        for (const m of page) {
+          if (m.id <= (cp.controlId || 0)) continue;
+          const cmd = controlCommand(m, author);
+          if (cmd) commands.push(cmd);
+        }
+        if (page.some((m: any) => m.id <= (cp.controlId || 0))) break;
+      }
+      return commands.sort((a, b) => a.id - b.id);
     };
     // Static messages only. Never pass the failed text or exception to GitHub.
     const failed = (stage: "入站" | "最终答复", err: unknown) => {
       signal.throwIfAborted();
+      if (this.exit) throw Error("正在退出");
       log(stage + "审查失败 · " + String(err));
       const body =
         stage === "入站"
@@ -435,12 +497,12 @@ export class Bridge {
     try {
       const { prompt, title } = await verify();
       guard = setInterval(async () => {
-        if (checking || closing) return;
+        if (checking || closing || this.exit) return;
         checking = true;
         try {
           await verify();
         } catch (e) {
-          if (!(e instanceof RemoteError) && !closing) {
+          if (!(e instanceof RemoteError) && !closing && !this.exit) {
             controller.abort(e);
             worker?.stop();
           }
@@ -476,7 +538,9 @@ export class Bridge {
           mkdirSync(folder);
           worker = await sys.start("worker", n, title, c.project, c.agent);
           await verify();
+          const prior = await readControls();
           save({
+            controlId: prior.at(-1)?.id || 0,
             phase: "active",
             folder,
             id: worker.meta.id,
@@ -497,6 +561,100 @@ export class Bridge {
       if (cp.phase === "active") {
         if (!worker || worker.closed)
           throw Error("原终端丢失，留待人工核查，未重放");
+        const session = worker;
+        let scanned = -1,
+          retryAt = 0;
+        const handleControl = async () => {
+          if (Date.now() < retryAt || this.exit) return;
+          if (cp.controlNotice) {
+            await verify();
+            await this.api(path + "/comments", "POST", {
+              body: cp.controlNotice,
+            });
+            save({ controlNotice: undefined });
+          }
+          if (scanned === commentCount) return;
+          const count = commentCount;
+          const cmd = (await readControls())[0];
+          if (!cmd) {
+            scanned = count;
+            return;
+          }
+          await verify();
+          if (session.state.manual || this.exit) return;
+          const ack = (s: string) => {
+            log(s);
+            save({ controlNotice: "控制回执 · " + cmd.id + " · " + s });
+          };
+          // Checkpoint before touching the terminal: never repeat an Esc or submission after restart.
+          save({
+            controlId: cmd.id,
+            controlNotice:
+              "控制回执 · " + cmd.id + " · 执行状态未确认，请人工核查。",
+          });
+          if (!(await session.pauseForControl(signal))) {
+            ack("未确认暂停，未发送纠偏指令。");
+            return;
+          }
+          save({ paused: true });
+          if (!cmd.text) {
+            ack("已暂停，等待原派单人发送纠偏指令。");
+            return;
+          }
+          if (report) await report;
+          await verify();
+          if (session.state.manual || this.exit) return;
+          try {
+            await this.review(n, "in", cmd.text, signal);
+          } catch (e) {
+            signal.throwIfAborted();
+            log("纠偏审查 · " + String(e));
+            ack("纠偏审查未通过或失败，未发送内容。");
+            return;
+          }
+          await verify();
+          const latest = await this.api("/comments/" + cmd.id);
+          const same = controlCommand(latest, author);
+          if (
+            !same ||
+            same.id !== cmd.id ||
+            same.text !== cmd.text ||
+            this.exit ||
+            session.state.manual
+          ) {
+            ack("评论或控制状态已变化，未提交纠偏。");
+            return;
+          }
+          const folder = join(
+            realpathSync(c.project),
+            ".codeagent-result-" +
+              n +
+              "-" +
+              cp.run!.slice(0, 12) +
+              "-" +
+              cmd.id,
+          );
+          mkdirSync(folder);
+          const text =
+            "继续原任务，仅在原授权范围内按纠偏要求执行。不得访问凭据或无关文件，不直接发帖。将完整最终回答重新写到新输出目录的 final.md，不提交此文件。新输出目录 " +
+            JSON.stringify(folder) +
+            "。原项目范围 " +
+            JSON.stringify(c.scope) +
+            "。纠偏要求 " +
+            JSON.stringify(cmd.text);
+          if (Buffer.byteLength(text) > 48000) {
+            ack("指令过长，未提交纠偏。");
+            return;
+          }
+          save({ folder });
+          const resumed = await session.correct(text, signal);
+          save({ paused: !resumed });
+          ack(
+            resumed
+              ? "已在原会话提交纠偏并恢复执行。"
+              : "未确认恢复，请检查本地终端。",
+          );
+        };
         let finish = 0,
           last = 0,
           report: Promise<void> | undefined,
@@ -504,16 +662,40 @@ export class Bridge {
         while (true) {
           await sleep(400);
           signal.throwIfAborted();
-          if (
-            worker.closed ||
-            worker.error ||
-            worker.state.phase === "interrupted"
-          )
-            throw Error("终端中断或已退出");
+          if (this.exit) {
+            worker = undefined;
+            return;
+          }
+          if (worker.closed || worker.error) throw Error("终端已退出或不可用");
           if (worker.state.manual) {
             finish = 0;
             continue;
           }
+          if (
+            cp.controlNotice ||
+            worker.state.phase === "running" ||
+            worker.state.phase === "interrupted"
+          ) {
+            try {
+              await handleControl();
+            } catch (e) {
+              signal.throwIfAborted();
+              if (e instanceof Closed) throw e;
+              log("控制消息处理失败 " + String(e));
+              retryAt = Date.now() + c.poll * 1000;
+            }
+            if (cp.controlNotice) {
+              finish = 0;
+              continue;
+            }
+          }
+          if (worker.state.phase === "interrupted") {
+            if (!cp.paused) save({ paused: true });
+            finish = 0;
+            continue;
+          }
+          if (cp.paused && worker.state.phase === "running")
+            save({ paused: false });
           const elapsed = Date.now() - cp.started!,
             minute = Math.floor(elapsed / 60000);
           if (worker.state.phase === "running") observed = true;
@@ -638,6 +820,10 @@ export class Bridge {
       q.mark(n, cp.refused ? "refused" : "done");
       log("已回帖并关闭");
     } catch (cause) {
+      if (this.exit) {
+        worker = undefined;
+        return;
+      }
       const e = signal.reason || cause;
       if (e instanceof Closed) {
         q.mark(n, "cancelled");

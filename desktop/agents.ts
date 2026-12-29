@@ -109,12 +109,44 @@ export class Agent {
   stop() {
     if (!this.closed && this.socket?.writable) this.send({ op: "stop" });
   }
+  async pauseForControl(signal: AbortSignal) {
+    if (this.state.manual || this.closed) return false;
+    if (this.state.phase === "running") this.send({ op: "pause" });
+    const until = Date.now() + 6000;
+    while (Date.now() < until) {
+      signal.throwIfAborted();
+      const state = this.state;
+      if (this.closed || state.manual || state.phase === "done") return false;
+      if (state.phase === "interrupted" && state.ready) return true;
+      await sleep(120);
+    }
+    return false;
+  }
+  async correct(text: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (
+      this.closed ||
+      this.state.manual ||
+      this.state.phase !== "interrupted" ||
+      !this.state.ready
+    )
+      return false;
+    this.send({ op: "dispatch", correction: true, text });
+    const until = Date.now() + 10000;
+    while (Date.now() < until) {
+      await sleep(150);
+      signal.throwIfAborted();
+      if (this.closed || this.state.manual) return false;
+      if (["running", "done"].includes(this.state.phase)) return true;
+    }
+    return false;
+  }
   async submit(text: string, signal: AbortSignal) {
     const until = Date.now() + 30000;
     while (Date.now() < until) {
       signal.throwIfAborted();
       if (this.closed) throw Error("终端提前退出");
-      if (this.state.ready) {
+      if (this.state.ready && this.state.phase === "idle") {
         this.send({ op: "dispatch", text });
         return;
       }

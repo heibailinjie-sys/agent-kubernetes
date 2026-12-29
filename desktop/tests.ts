@@ -1,3 +1,4 @@
+import { controlCommand, statusTitle } from "./collaboration";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
@@ -549,3 +550,220 @@ test(
     }
   },
 );
+
+test("online issue and heartbeat reused across clean exits, export gated on successful polling", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-online-"));
+  const user = { login: "listener" };
+  let status: any,
+    pulse: any,
+    created = 0,
+    beats = 0;
+  const http: typeof fetch = async (u, opt) => {
+    const url = new URL(String(u)),
+      p = url.pathname.split("/issues").at(-1)!;
+    const body = JSON.parse(String(opt?.body || "{}"));
+    if (url.pathname === "/user") return Response.json(user);
+    if (p === "" && opt?.method === "POST") {
+      created++;
+      status = {
+        user,
+        number: 9,
+        state: "open",
+        title: body.title,
+        body: null,
+      };
+      return Response.json(status);
+    }
+    if (!p) return Response.json(status ? [status] : []);
+    if (p === "/9") {
+      Object.assign(status, body);
+      return Response.json(status);
+    }
+    if (p === "/9/comments" && opt?.method === "GET")
+      return Response.json(pulse ? [pulse] : []);
+    if (p === "/9/comments" && opt?.method === "POST") beats++;
+    if (p === "/9/comments" || p === "/comments/42") {
+      pulse = { id: 42, user, body: body.body };
+      return Response.json(pulse);
+    }
+    throw Error("unexpected " + p);
+  };
+  try {
+    for (let i = 0; i < 2; i++) {
+      const b = new Bridge(
+        { ...cfg, project: dir, prompt_in: "custom private" },
+        "private-value",
+        dir,
+        sys,
+        http,
+      );
+      assert.throws(() => b.exportSkill());
+      b.start();
+      for (let x = 0; x < 20 && !b.canExport; x++) await sleep(50);
+      const content = b.exportSkill();
+      assert.ok(
+        content.includes("demo/repo/issues/9") &&
+          content.includes("## CodeAgent correct v1"),
+      );
+      assert.ok(
+        !content.includes("private-value") &&
+          !content.includes("custom private") &&
+          !content.includes(dir),
+      );
+      assert.equal(status.title, statusTitle(cfg));
+      assert.ok(!status.title.includes(cfg.tag));
+      assert.equal(status.state, "open");
+      assert.equal(b.queue.next(), undefined);
+      if (i) b.stop();
+      else await b.shutdown();
+      assert.throws(() => b.exportSkill());
+      for (let x = 0; x < 30 && b.listening; x++) await sleep(50);
+      assert.equal(status.state, "closed");
+    }
+    assert.equal(created, 1);
+    assert.equal(beats, 1);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+const comment = {
+  id: 44,
+  created_at: "t",
+  updated_at: "t",
+  user: { login: "test" },
+  body: "## CodeAgent correct v1\n\nread README only",
+};
+test("controls require original author, exact syntax and an unedited comment", () => {
+  assert.equal(controlCommand(comment, "TEST")?.text, "read README only");
+  assert.equal(controlCommand(comment, "other"), undefined);
+  assert.equal(
+    controlCommand({ ...comment, updated_at: "later" }, "test"),
+    undefined,
+  );
+  assert.equal(
+    controlCommand({ ...comment, body: "## CodeAgent pause v1" }, "test")?.text,
+    "",
+  );
+  for (const body of [
+    "ordinary comment",
+    "> " + comment.body,
+    comment.body + "\x1b",
+    comment.body.repeat(500),
+  ])
+    assert.equal(controlCommand({ ...comment, body }, "test"), undefined);
+});
+test(
+  "live worker double Esc, confirmed pause and same-session correction via mock GitHub",
+  { skip: process.platform === "win32", timeout: 22000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-control-"));
+    const entry = join(dir, "fixture");
+    writeFileSync(
+      entry,
+      `#!/usr/bin/env node
+ process.stdin.setRawMode(true);
+ function draw(t){process.stdout.write('\\x1b[2J\\x1b[H'+t+'\\r\\n│ > Anything I can assist you with?\\r\\n│ (Cycle shift+tab) | test | Agent: Standard')}
+ draw("hello");
+ let esc=0,buf="";
+ process.stdin.on("data",x=>{
+  if(x.length===1&&x[0]===27){draw(++esc===1?" Running… (1s)\\r\\n Press Esc again to interrupt":"⊘ Interrupted after 2s");return;}
+  buf+=x;
+  if(!buf.endsWith("\\r"))return;
+  if(!esc)draw(" Running… (1s)\\r\\n Interrupt esc");
+  else if(esc===2&&buf.includes("read README only")){
+   const dir=JSON.parse(buf.split("新输出目录 ")[1].split("。原项目范围")[0]);
+   require("fs").writeFileSync(dir+"/final.md","corrected");
+   draw("❖ Worked for 1s");
+  }
+  buf="";
+ });
+ `,
+      { mode: 0o755 },
+    );
+    const actor = new Agent(metadata("worker", 3, "demo", dir), () => {});
+    const messages: string[] = [];
+    const comments: any[] = [
+      { ...comment, id: 43, body: "## CodeAgent pause v1" },
+    ];
+    const b = new Bridge(
+      { ...cfg, project: dir, poll: 0.2 },
+      "",
+      dir,
+      { ...sys, find: () => actor },
+      async (u, opt) => {
+        if (opt?.method === "POST") {
+          const obj = JSON.parse(String(opt.body));
+          messages.push(obj.body);
+          if (messages.length === 1) comments.push(comment);
+          return Response.json(obj);
+        }
+        if (opt?.method === "PATCH") return Response.json({ state: "closed" });
+        if (String(u).endsWith("/comments/44")) return Response.json(comment);
+        return Response.json(
+          String(u).includes("comments")
+            ? comments
+            : { ...issue, comments: comments.length },
+        );
+      },
+    );
+    let reviews: string[] = [];
+    b.review = async (n, d, t) => {
+      reviews.push(d);
+      return t;
+    };
+    try {
+      await actor.connect(entry);
+      await actor.submit("initial", AbortSignal.timeout(6000));
+      b.queue.save(3, {
+        phase: "active",
+        run: uid(),
+        started: Date.now(),
+        id: actor.meta.id,
+        folder: dir,
+      });
+      await b.execute(3, "v1");
+      assert.match(messages[0], /已暂停/);
+      assert.match(messages[1], /已在原会话/);
+      assert.match(messages[2], /^corrected/);
+      assert.deepEqual(reviews, ["in", "out"]);
+    } finally {
+      actor.stop();
+      b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  },
+);
+test("failed heartbeat keeps export disabled and shutdown closes the status issue", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-no-pulse-"));
+  const user = { login: "listener" };
+  const item = {
+    number: 70,
+    title: statusTitle(cfg),
+    body: null,
+    state: "open",
+    user,
+  };
+  const b = new Bridge(cfg, "token", dir, sys, async (u, o) => {
+    const p = new URL(String(u)).pathname.split("/issues").at(-1);
+    if (p === "/user") return Response.json(user);
+    if (p === "/70/comments" && o?.method === "POST")
+      return Response.json({}, { status: 403 });
+    if (p === "/70/comments") return Response.json([]);
+    if (p === "/70") {
+      if (o?.method === "PATCH") item.state = "closed";
+      return Response.json(item);
+    }
+    return Response.json([item]);
+  });
+  try {
+    b.start();
+    for (let i = 0; i < 30 && !b.message.includes("403"); i++) await sleep(40);
+    assert.match(b.message, /403/);
+    assert.throws(() => b.exportSkill());
+    await b.shutdown();
+    assert.equal(item.state, "closed");
+  } finally {
+    for (let i = 0; i < 20 && b.listening; i++) await sleep(50);
+    rmSync(dir, { recursive: true });
+  }
+});

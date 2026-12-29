@@ -29,8 +29,8 @@ let db: DatabaseSync,
   c: Config = { ...defaults },
   token = "",
   bridge: Bridge | undefined;
-let testing = false,
-  exiting = false;
+let exiting = false,
+  quitReady = false;
 const home = join(homedir(), ".codeagent-bridge");
 function log(s: string) {
   logs.unshift(
@@ -60,12 +60,7 @@ function remember() {
     encrypt(
       JSON.stringify(
         [...agents.values()]
-          .filter(
-            (a) =>
-              !a.closed &&
-              a.meta.role !== "review" &&
-              !(testing && a.meta.role === "worker"),
-          )
+          .filter((a) => !a.closed && a.meta.role !== "review")
           .map((a) => a.meta),
       ),
     ),
@@ -125,6 +120,7 @@ function open(key: string) {
         return;
       }
     }
+    e.preventDefault();
     exiting = true;
     app.quit();
   });
@@ -171,52 +167,7 @@ const sys: System = {
     }
   },
 };
-async function localTest() {
-  if (testing || bridge?.listening) throw Error("请先停止监听或等待联调完成");
-  if (!c.project) throw Error("请先配置工作目录");
-  const cfg = {
-    ...c,
-    repo: "offline/test",
-    authors: ["offline"],
-    tag: "[test]",
-    scope: c.scope || "仅阅读当前工作目录的 README 并生成报告",
-  };
-  const issue = {
-    number: 1,
-    id: 1,
-    state: "open",
-    updated_at: "test",
-    user: { login: "offline" },
-    title: "本地联调",
-    body: "## CodeAgent v1\n\n### Prompt\n\n仅阅读项目根目录 README.md，用一句话概括用途，不运行命令、不修改业务文件。只允许按协作协议写入本次结果。",
-  };
-  const comments: { body: string }[] = [];
-  const mock: typeof fetch = async (url, opts) => {
-    if (opts?.method === "POST") {
-      const comment = JSON.parse(String(opts.body));
-      comments.push(comment);
-      log("本地预览 · " + comment.body.split("<!--")[0].slice(0, 800));
-      return Response.json(comment);
-    }
-    if (opts?.method === "PATCH") issue.state = "closed";
-    return Response.json(String(url).includes("/comments") ? comments : issue);
-  };
-  const b = new Bridge(cfg, "", home, sys, mock);
-  testing = true;
-  try {
-    b.queue.db.exec(
-      "DELETE FROM desktop_cp; DELETE FROM jobs; DELETE FROM cursor",
-    );
-    b.queue.add([], cfg);
-    b.queue.add([issue], cfg);
-    await b.execute(1, "test");
-  } finally {
-    b.queue.db.close();
-    testing = false;
-  }
-}
 function listen() {
-  if (testing) throw Error("请等待本地联调结束");
   if (bridge?.listening) return;
   c = settings(c);
   const missing = missingForWatch(c, !!token);
@@ -237,11 +188,24 @@ function setup() {
     const w = windows.get(key)!;
     if (key === "home") {
       switch (op) {
-        case "test":
-          return localTest();
+        case "skill": {
+          const current = bridge;
+          if (!current?.canExport) throw Error("请等待监听成功");
+          const result = await dialog.showSaveDialog(w, {
+            defaultPath: "SKILL.md",
+            filters: [{ name: "Markdown", extensions: ["md"] }],
+          });
+          if (!result.filePath) return false;
+          if (bridge !== current || !current.canExport)
+            throw Error("监听已变化，请重新导出");
+          writeFileSync(result.filePath, current.exportSkill(), "utf8");
+          log("已导出协作 Skill");
+          return true;
+        }
         case "list":
           return {
-            testing,
+            canExport: !!bridge?.canExport,
+            onlineIssue: bridge?.presence.number,
             reviewIn: c.review_in,
             reviewOut: c.review_out,
             missing: missingForWatch(c, !!token),
@@ -322,7 +286,7 @@ function setup() {
           );
         }
         case "save": {
-          if (testing || bridge?.listening)
+          if (bridge?.listening)
             throw Error("请先在主窗口暂停接单并等待当前任务完成");
           const next = settings(arg);
           if (arg.clear && arg.token?.trim())
@@ -426,12 +390,19 @@ else {
   app.on("second-instance", () => {
     if (windows.has("home")) open("home");
   });
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
+    if (quitReady) return;
     exiting = true;
-    bridge?.shutdown();
-    for (const a of agents.values())
-      if (a.meta.role === "review" || (testing && a.meta.role === "worker"))
-        a.stop();
+    for (const a of agents.values()) if (a.meta.role === "review") a.stop();
+    if (!bridge?.listening) return;
+    event.preventDefault();
+    void Promise.race([
+      bridge.shutdown(),
+      new Promise((resolve) => setTimeout(resolve, 10000)),
+    ]).finally(() => {
+      quitReady = true;
+      app.quit();
+    });
   });
   app
     .whenReady()

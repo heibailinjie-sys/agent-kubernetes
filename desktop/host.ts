@@ -161,7 +161,8 @@ async function start() {
           !manual &&
           !pending &&
           !busy &&
-          info.phase === "idle" &&
+          (info.phase === "idle" ||
+            (meta.role === "worker" && info.phase === "interrupted")) &&
           Date.now() - since >= 800,
       },
       screen:
@@ -209,16 +210,51 @@ async function start() {
       status();
       return;
     }
+    if (m.op === "pause" && meta.role === "worker") {
+      refresh();
+      if (manual || busy || info.phase !== "running") return;
+      change("收到远程暂停请求");
+      const confirm = () =>
+        screen().some((l) => /^\s*Press Esc again to interrupt/i.test(l));
+      if (confirm()) {
+        p.write("\x1b");
+        return;
+      }
+      p.write("\x1b");
+      let ticks = 0;
+      const check = setInterval(() => {
+        refresh();
+        if (
+          manual ||
+          busy ||
+          info.phase === "interrupted" ||
+          info.phase === "done" ||
+          ++ticks > 20
+        ) {
+          clearInterval(check);
+          return;
+        }
+        if (confirm()) {
+          clearInterval(check);
+          p.write("\x1b");
+        }
+      }, 60);
+      return;
+    }
     if (m.op === "dispatch") {
       refresh();
       if (
         manual ||
-        info.phase !== "idle" ||
+        (m.correction
+          ? meta.role !== "worker" || info.phase !== "interrupted"
+          : info.phase !== "idle") ||
         pending ||
         busy ||
         Date.now() - since < 800
-      )
+      ) {
+        if (m.correction) return;
         throw Error("终端未就绪");
+      }
       if (
         Buffer.byteLength(m.text) > 48000 ||
         /[\x00-\x1f\x7f-\x9f]/.test(m.text)

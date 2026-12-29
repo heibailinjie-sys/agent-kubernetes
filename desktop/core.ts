@@ -157,7 +157,7 @@ export function identify(lines: string[]) {
   for (let j = i - 1; j >= 0; j--) {
     if (/^\s*┃/.test(lines[j])) break;
     if (/^\s*⊘ Interrupted after/.test(lines[j]))
-      return status("interrupted", "已中断");
+      return status("interrupted", "已暂停");
     if (/^\s*❖ Worked for/.test(lines[j]))
       return status("done", "已完成", lines[j].split("·")[0].trim());
   }
