@@ -103,8 +103,8 @@ function home() {
       <div><b>GitHub Issue</b><span>保存任务和回帖</span></div><span>↔</span>
       <div><b>桌面程序与 Agent</b><span>接单、执行、回报</span></div>
     </div>
-    <h2>先启动一个会话</h2>
-    <p>在实际执行任务的环境里安装并登录 CodeAgent。在主界面点击「新增 Agent」，选择 Windows 本机和项目目录，或选择 Linux 容器，填写宿主机 SSH 信息、容器名和容器内项目路径，核对指纹并测试连接。保存后点击该行的「新建会话」。手动使用无需配置 GitHub。</p>
+    <h2>添加接单的 Agent</h2>
+    <p>在实际执行任务的环境里安装并登录 CodeAgent。在主界面点击「新增 Agent」，选择 Windows 本机和项目目录，或选择 Linux 容器，填写宿主机 SSH 信息、容器名和容器内项目路径，核对指纹并测试连接。只需本地操作时，保存后点击齿轮旁的命令行图标即可新建会话，无需配置 GitHub。</p>
     <h2>让 GPT 派发第一张任务单</h2>
     <ol>
       <li><b>设置接单规则。</b>在新建窗口或该行的齿轮设置中给 Agent 一个唯一标记，例如 <code>[local-agent]</code>。填写派单仓库（如 <code>team/project</code>）、允许创建任务的 GitHub 登录名、项目授权范围和对该仓库有 Issues 读写权限的 Token。字段旁的问号有填写示例。</li>
@@ -215,8 +215,8 @@ function home() {
         <div class="target-state"><span class="pill ${state}">${esc(p.message)}</span>
         <small>${p.onlineIssue ? "在线单 #" + p.onlineIssue : ""}${p.active ? " · 执行 #" + p.active : ""}</small></div>
         <div class="row actions"><button class="bare" data-profile="${id}" data-op="configure" aria-label="设置 ${esc(p.tag)}" title="设置">${icon("gear")}</button>
-        <button data-profile="${id}" data-op="listen" ${missing || p.starting ? "disabled" : ""}>${p.watch ? "暂停接单" : "开始监听"}</button>
-        <button class="primary" data-profile="${id}" data-op="${p.project ? "new" : "configure"}">${p.project ? "新建会话" : "配置项目"}</button></div></section>`;
+        <button class="bare" data-profile="${id}" data-op="new" title="${p.project ? "新建会话" : "请先在设置中配置项目目录"}" aria-label="新建会话 ${esc(p.tag)}" ${p.project ? "" : "disabled"}>${icon("terminal", 18)}</button>
+        <button class="${!p.watch && !missing && !p.starting ? "primary" : ""}" data-profile="${id}" data-op="listen" ${missing || p.starting ? "disabled" : ""}>${p.watch ? "暂停接单" : "开始监听"}</button></div></section>`;
       })
       .join("");
     if (
@@ -255,7 +255,7 @@ function home() {
           return `<button data-id="${esc(a.id)}" class="item ${a.phase === "running" ? "busy" : ""}"><span class="row slim"><span class="sq">${icon(a.role === "review" ? "shield" : "terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>PID ${a.pid || "…"} · ${a.manual ? "人工控制" : a.role === "review" ? "只读" : "程序控制"}</small></span></span><span>${roleName(a.role)}</span><span>${badge(a)}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${duration}</time>${icon("arrow")}</button>`;
         })
         .join("") ||
-      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "all" ? "暂无活跃会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "可新建手动会话，或开启 Issue 监听。"}</p></div>`;
+      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "all" ? "暂无活跃会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
     if (el("rows").innerHTML !== html && !el("rows").matches(":active"))
       el("rows").innerHTML = html;
     el("events").innerHTML = events(d.logs) || "<small>暂无活动</small>";
@@ -717,7 +717,7 @@ async function preferences() {
 async function terminalWindow() {
   content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 class="cut" id="title"></h2><small id="pid"></small></div><div class="push" id="phase"></div><label class="check sub"><input type="checkbox" id="history">含回滚历史</label><button id="export">${icon("download")} 导出文本</button></header>
  <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span id="model"></span><span class="push" id="dims"></span></div><div id="screen"></div><form class="row compose"><input id="prompt" placeholder="请输入单行指令"><button class="primary" id="send">发送 ↵</button></form><div class="sub note" id="hint"></div></section>
- <aside class="panel"><div class="block"><h2>会话控制</h2><p id="mode"></p><button id="toggle" class="primary"></button><button id="esc">发送 Esc</button><button id="ctrl">发送 Ctrl+C</button><button class="danger" id="end">结束会话</button></div>
+ <aside class="panel"><div class="block"><h2>会话控制</h2><p id="mode"></p><button id="toggle" class="primary"></button><button id="esc">发送 Esc</button><button class="danger" id="end">结束会话</button></div>
  <div class="block"><h2>会话信息</h2><p class="wrap" id="metrics"></p><small>工作目录</small><p id="cwd"></p></div><div class="block"><h2>状态变化</h2><p id="changes" class="wrap"></p></div></aside></div>`;
   const term = new Terminal({
     fontFamily: 'Consolas, "Liberation Mono", monospace',
@@ -762,7 +762,7 @@ async function terminalWindow() {
     el("end").style.display = s.closed ? "none" : "flex";
     el("end").textContent =
       s.role === "manual" ? "结束会话" : "人工停止任务 #" + s.issue;
-    for (const id of ["send", "esc", "ctrl", "prompt"])
+    for (const id of ["send", "esc", "prompt"])
       (el(id) as HTMLButtonElement).disabled = !write;
     term.options.disableStdin = !write;
     el("hint").textContent = s.closed
@@ -823,7 +823,6 @@ async function terminalWindow() {
   fitTerm();
   el("toggle").onclick = () => input("mode", { manual: !state.manual });
   el("esc").onclick = () => key("\x1b");
-  el("ctrl").onclick = () => key("\x03");
   el("end").onclick = async () => {
     const message =
       state.role === "manual"

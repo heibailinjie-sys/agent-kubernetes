@@ -542,7 +542,15 @@ aside {
   gap: 6px;
 }
 .actions .bare {
+  width: 34px;
   padding: 7px;
+  color: var(--muted);
+}
+.actions .bare:hover:not(:disabled) {
+  color: var(--blue);
+}
+.actions [data-op="listen"] {
+  margin-left: 4px;
 }
 .common {
   margin-top: 15px;
