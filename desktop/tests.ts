@@ -1,4 +1,4 @@
-import { controlCommand, statusTitle } from "./collaboration";
+import { controlCommand, Presence, statusTitle } from "./collaboration";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
@@ -601,6 +601,10 @@ test("online issue and heartbeat reused across clean exits, export gated on succ
       b.start();
       for (let x = 0; x < 20 && !b.canExport; x++) await sleep(50);
       const content = b.exportSkill();
+      assert.match(content, /每 10 秒轮询接单/);
+      assert.match(content, /每 10 分钟更新/);
+      assert.match(content, /1800 秒/);
+      assert.equal(settings({ ...cfg, poll: 5 }).poll, 5);
       assert.ok(
         content.includes("demo/repo/issues/9") &&
           content.includes("## CodeAgent correct v1"),
@@ -766,4 +770,30 @@ test("failed heartbeat keeps export disabled and shutdown closes the status issu
     for (let i = 0; i < 20 && b.listening; i++) await sleep(50);
     rmSync(dir, { recursive: true });
   }
+});
+
+test("heartbeat waits ten minutes and expires after three missed updates", async (t) => {
+  let now = 2000000,
+    writes = 0;
+  t.mock.method(Date, "now", () => now);
+  const user = { login: "listener" };
+  const issue = { number: 9, title: statusTitle(cfg), state: "open", user };
+  const status = new Presence(cfg, async (path) => {
+    if (path === "/user") return user;
+    if (path.startsWith("?")) return [issue];
+    if (path === "/9") return issue;
+    if (path.startsWith("/9/comments?")) return [];
+    assert.equal(path, writes ? "/comments/42" : "/9/comments");
+    writes++;
+    return { id: 42, user };
+  });
+  await status.online();
+  now += 599999;
+  await status.online();
+  assert.equal(writes, 1);
+  now++;
+  await status.online();
+  assert.equal(writes, 2);
+  now += 1800000;
+  assert.equal(status.fresh, false);
 });

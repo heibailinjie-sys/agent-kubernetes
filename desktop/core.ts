@@ -41,7 +41,7 @@ export const defaults: Config = {
     "默认通过。仅遮盖确实包含密码、私钥、访问令牌、会话凭据等秘密的行。任务编号（例如 AK29-R7）、Issue 编号、提交哈希、IP、实验室路径、工具名、性能数据及已脱敏占位符本身都不是秘密，原样保留。不要仅凭字符串形状或提到凭据就遮盖。只有无法安全逐行遮盖时才拒绝。",
   browser: true,
   auto: false,
-  poll: 5,
+  poll: 10,
 };
 export const requiredForWatch = {
   repo: "仓库",

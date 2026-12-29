@@ -12,7 +12,7 @@ export class Presence {
   private pending?: Promise<void>;
   private closing?: Promise<void>;
   private get interval() {
-    return Math.max(90, this.cfg.poll) * 1000;
+    return 10 * 60 * 1000;
   }
   get ttl() {
     return Math.ceil(this.interval / 1000) * 3;
@@ -187,7 +187,7 @@ export function skillText(c: Config, status: Presence) {
       statusTitle(c) +
       "」、状态为 open，且同账号的 " +
       pulse +
-      " 心跳评论 updated_at 距今不超过 " +
+      " 心跳评论（约每 10 分钟更新）的 updated_at 距今不超过 " +
       status.ttl +
       " 秒时才派单。使用当前 UTC 时间核对，无法确认时停止并说明。不要编辑、评论或关闭状态单。在线表示接单，执行可能排队。",
     "",
