@@ -795,6 +795,7 @@ async function terminalWindow() {
     el("phase").innerHTML = badge(s);
     const write = s.manual && !s.closed,
       review = s.role === "review";
+    document.querySelector(".compose")!.classList.toggle("inactive", !write);
     el("mode").textContent = s.closed
       ? "已断开"
       : review
@@ -846,6 +847,25 @@ async function terminalWindow() {
   }
   desk.frames((m) => (buffering ? early.push(m) : receive(m)));
   const initial = await req("snapshot");
+  const local = !!initial.localSession;
+  let zoom: number | undefined;
+  if (local) {
+    content.classList.add("local-session");
+    el("dims").insertAdjacentHTML(
+      "afterend",
+      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button></div>',
+    );
+    const adjust = (step: number) => {
+      zoom = step
+        ? Math.max(8, Math.min(28, term.options.fontSize + step))
+        : undefined;
+      fitTerm();
+    };
+    el("smaller").onclick = () => adjust(-1);
+    el("larger").onclick = () => adjust(1);
+    el("autoFit").onclick = () => adjust(0);
+    if (initial.status.role !== "manual") term.options.lineHeight = 1.15;
+  }
   term.resize(initial.status.cols, initial.status.rows);
   receive(initial);
   buffering = false;
@@ -854,7 +874,27 @@ async function terminalWindow() {
     if (state.manual && !state.closed) key(text);
   });
   function fitTerm() {
-    if (state.role !== "manual") {
+    if (local && state.role !== "manual") {
+      // Keep the PTY grid unchanged so viewing cannot reflow the agent's prompts.
+      const box = el("screen");
+      const grid = box.querySelector(".xterm-screen") as HTMLElement;
+      if (zoom === undefined) {
+        let lo = 8,
+          hi = 24;
+        while (lo < hi) {
+          const size = Math.ceil((lo + hi) / 2);
+          term.options.fontSize = size;
+          if (
+            grid.offsetWidth + 18 <= box.clientWidth &&
+            grid.offsetHeight <= box.clientHeight
+          )
+            lo = size;
+          else hi = size - 1;
+        }
+        term.options.fontSize = lo;
+      } else term.options.fontSize = zoom;
+      term.element.style.width = grid.offsetWidth + 18 + "px";
+    } else if (state.role !== "manual") {
       term.resize(state.cols, state.rows);
       term.options.fontSize = Math.max(
         8,
@@ -865,8 +905,17 @@ async function terminalWindow() {
         ),
       );
     } else {
+      if (local) term.options.fontSize = zoom ?? 16;
       fit.fit();
       if (!state.closed) input("resize", { cols: term.cols, rows: term.rows });
+    }
+    if (local) {
+      el("point").textContent = term.options.fontSize + " px";
+      (el("smaller") as HTMLButtonElement).disabled =
+        term.options.fontSize <= 8;
+      (el("larger") as HTMLButtonElement).disabled =
+        term.options.fontSize >= 28;
+      el("autoFit").setAttribute("aria-pressed", String(zoom === undefined));
     }
     el("dims").textContent = term.cols + " × " + term.rows;
   }

@@ -87,10 +87,18 @@ function remember() {
     ),
   );
 }
+function isLocalSession(key: string) {
+  const agent = agents.get(key);
+  if (!agent) return false;
+  const profile = profiles.find(
+    (p) => p.id === (agent.meta.profile || "default"),
+  );
+  return !!profile && !profile.remote;
+}
 function open(key: string) {
   const old = windows.get(key);
   if (old) {
-    old.restore();
+    if (old.isMinimized()) old.restore();
     old.show();
     old.focus();
     return;
@@ -125,7 +133,10 @@ function open(key: string) {
   w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   w.webContents.on("will-navigate", (e) => e.preventDefault());
   w.on("closed", () => windows.delete(key));
-  w.once("ready-to-show", () => w.show());
+  w.once("ready-to-show", () => {
+    if (isLocalSession(key)) w.maximize();
+    w.show();
+  });
   w.on("close", (e) => {
     if (!main || exiting) return;
     if (
@@ -569,7 +580,12 @@ function setup() {
     }
     const a = agents.get(key);
     if (!a) throw Error("会话已结束");
-    if (op === "snapshot") return { status: a.publicInfo(), data: a.history };
+    if (op === "snapshot")
+      return {
+        status: a.publicInfo(),
+        data: a.history,
+        localSession: isLocalSession(key),
+      };
     if (
       op === "input" &&
       ["resize", "mode", "key", "prompt"].includes(arg.op)
