@@ -286,12 +286,20 @@ async function testRemote(w: BrowserWindow, arg: any, old?: Profile) {
     arg.password ||
     (sameLogin(old?.remote, r) && old?.password ? decrypt(old.password) : "");
   if (!password) throw Error("请填写 SSH 密码，修改主机或用户后需重新输入");
+  if (!arg.project?.trim())
+    throw Error("配置 · 请填写容器内项目目录，例如 /workspace/project。");
   const project = settings({ project: arg.project }, true).project;
   const test = () => probe({ ...r, password }, project);
   try {
     return { version: await test(), fingerprint: r.fingerprint };
   } catch (e) {
-    if (!(e instanceof HostKey) || r.fingerprint) throw e;
+    if (!(e instanceof HostKey)) throw e;
+    if (r.fingerprint)
+      throw Error(
+        "SSH 主机指纹已改变，已停止连接，未发送密码。\n当前指纹 " +
+          e.fingerprint +
+          "\n请向管理员核实主机身份及密钥变更原因。",
+      );
     const choice = await dialog.showMessageBox(w, {
       type: "warning",
       buttons: ["取消", "指纹一致，继续"],

@@ -432,7 +432,7 @@ async function preferences() {
  <label>SSH 密码<input id="password" type="password" autocomplete="new-password"></label>
  ${field("container", '<input id="container" placeholder="my-container">')}
  <button type="button" id="test">测试连接</button>
- <small class="wide wrap" id="testStatus"></small>
+ <small class="wide wrap" id="testStatus" role="status"></small>
  <small class="wide warn">仅配置可信项目。Linux 启动时会自动确认匹配的目录信任提示，项目中的 .cac 配置和 .mcp.json 的 headersHelper 命令可能自动执行。</small>
  </div>
  ${field("project", '<span class="row"><input id="project" placeholder="选择 CodeAgent 工作目录"><button type="button" data-pick="project">浏览…</button></span>', true)}
@@ -561,7 +561,8 @@ async function preferences() {
   el("test").onclick = async () => {
     input("test").disabled = true;
     const version = edits;
-    status.textContent = "正在连接容器…";
+    status.classList.remove("warn");
+    status.textContent = "正在测试 SSH、Docker 容器、项目目录和 CodeAgent…";
     try {
       const r = await req("test", {
         id: data.id,
@@ -574,19 +575,26 @@ async function preferences() {
       status.textContent =
         "连接成功 · CodeAgent " + r.version + " · " + fingerprint;
     } catch (e) {
-      status.textContent = (e as Error).message.replace(
+      if (edits !== version) return;
+      const message = (e as Error).message.replace(
         /^Error invoking remote method.*?Error: /,
         "",
       );
+      status.classList.add("warn");
+      status.textContent =
+        message === "已取消连接"
+          ? message
+          : "连接测试失败 · " + message.replace(/。(?=请)/, "。\n");
     } finally {
       input("test").disabled = false;
     }
   };
   el("prefs").addEventListener("input", (e) => {
     const id = (e.target as HTMLElement).id;
-    if ([...names, "password", "project"].includes(id)) {
+    if ([...names, "password", "project", "kind"].includes(id)) {
       edits++;
       if (["host", "port"].includes(id)) fingerprint = "";
+      status.classList.remove("warn");
       status.textContent = "配置已变更，请重新测试连接";
     }
   });

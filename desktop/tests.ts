@@ -1309,7 +1309,15 @@ test("失败后手动重试，设置、监听与多个会话只检测一次", as
     rmSync(dir, { recursive: true, force: true });
   }
 });
-import { endpoint, HostKey, probe, remoteFiles, Remote } from "./remote";
+import {
+  endpoint,
+  HostKey,
+  probe,
+  remoteFiles,
+  Remote,
+  containerFailure,
+  sshFailure,
+} from "./remote";
 import { Server as SSHServer } from "ssh2";
 import { generateKeyPairSync } from "node:crypto";
 import { spawn as child } from "node:child_process";
@@ -1436,6 +1444,61 @@ test("Linux 首次信任仅匹配本项目、完整提示和默认 Yes 选项", 
     ),
   );
 });
+test("连接测试区分字段、网络和容器故障，错误消息不回显原始输出", () => {
+  const base = {
+    host: "127.0.0.1",
+    port: 22,
+    username: "user",
+    container: "mock",
+    fingerprint: "",
+  };
+  assert.throws(
+    () => endpoint({ ...base, host: "http://example" }),
+    /宿主机 IP/,
+  );
+  assert.throws(() => endpoint({ ...base, port: 0 }), /SSH 端口/);
+  assert.throws(() => endpoint({ ...base, username: "" }), /用户名/);
+  assert.throws(() => endpoint({ ...base, container: "bad!" }), /容器名称/);
+  for (const code of [
+    "ECONNREFUSED",
+    "EHOSTUNREACH",
+    "ETIMEDOUT",
+    "ECONNRESET",
+    "ENETUNREACH",
+  ]) {
+    assert.match(
+      sshFailure({ code, message: "private-value" }).message,
+      new RegExp(code),
+    );
+  }
+  assert.match(sshFailure({ level: "client-timeout" }).message, /12 秒/);
+  assert.match(sshFailure({ level: "handshake" }).message, /握手/);
+  assert.doesNotMatch(
+    sshFailure({ message: "private-value" }).message,
+    /private/,
+  );
+  for (const [line, expected] of [
+    ["bash: docker: command not found", "找不到 docker"],
+    [
+      "permission denied while trying to connect to the Docker daemon socket",
+      "访问权限",
+    ],
+    ["Cannot connect to the Docker daemon", "守护进程"],
+    ["Error response from daemon: No such container: demo", "未找到容器"],
+    ["Container 123 is not running", "未运行"],
+    [
+      "OCI runtime exec failed: chdir to cwd failed: no such file or directory",
+      "项目目录",
+    ],
+    ['exec: "bash": executable file not found in $PATH', "启动 Bash"],
+    ["unknown failure", "docker exec"],
+  ]) {
+    const msg = containerFailure(line + " password=private-value", 125).message;
+    assert.ok(msg.includes(expected), msg);
+    assert.match(msg, /退出码 125/);
+    assert.doesNotMatch(msg, /private-value/);
+  }
+});
 test(
   "SSH 真实握手、指纹锁定、模拟 Docker、远程结果与独立进程退出核验",
   { skip: process.platform !== "linux", timeout: 35000 },
@@ -1522,6 +1585,23 @@ test(
       });
       assert.equal(passwords, 0);
       assert.equal(await probe(r, dir), "1.2616.02");
+      await assert.rejects(
+        probe({ ...r, password: "wrong-password" }, dir),
+        /SSH 认证/,
+      );
+      await assert.rejects(
+        probe(r, join(dir, "absent")),
+        /项目目录.*退出码 22/,
+      );
+      writeFileSync(
+        join(dir, "codeagent"),
+        "#!/bin/bash\necho private-value >&2\nexit 42\n",
+      );
+      await assert.rejects(probe(r, dir), (err: Error) => {
+        assert.match(err.message, /--version 退出码 42.*-version 退出码 42/);
+        assert.doesNotMatch(err.message, /private-value/);
+        return true;
+      });
       writeFileSync(
         join(dir, "codeagent"),
         `#!/bin/bash

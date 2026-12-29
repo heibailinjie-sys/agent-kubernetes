@@ -15,16 +15,18 @@ export type Endpoint = {
 export type Remote = Endpoint & { password: string };
 export function endpoint(raw: Endpoint): Endpoint {
   const { host, port, username, container, fingerprint } = raw;
-  if (
-    !isIP(host) ||
-    !Number.isInteger(port) ||
-    port < 1 ||
-    port > 65535 ||
-    !username ||
-    /[\s\x00]/.test(username) ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container)
-  )
-    throw Error("请检查宿主机 IP、SSH 端口、用户名和容器名称");
+  if (!isIP(host))
+    throw Error(
+      "配置 · 宿主机 IP 无效。请填写 IPv4 或 IPv6 地址，端口单独填写。",
+    );
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    throw Error("配置 · SSH 端口必须是 1 到 65535 的整数。");
+  if (!username || /[\s\x00]/.test(username))
+    throw Error("配置 · SSH 用户名不能为空或包含空格。");
+  if (!container || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(container))
+    throw Error(
+      "配置 · 容器名称或 ID 须以字母或数字开头，其余只能包含字母、数字、点、下划线和连字符。",
+    );
   return { host, port, username, container, fingerprint: fingerprint || "" };
 }
 export function sameLogin(a: Endpoint | undefined, b: Endpoint) {
@@ -38,17 +40,119 @@ export function sameLogin(a: Endpoint | undefined, b: Endpoint) {
 }
 export class HostKey extends Error {
   constructor(public fingerprint: string) {
-    super("SSH 主机指纹未确认或已改变");
+    super("SSH 主机指纹未确认或与保存值不一致。请先向管理员核实主机身份。");
   }
+}
+// Match known diagnostics only. SSH banners, stderr and shell output may contain secrets.
+export function sshFailure(e: {
+  code?: string;
+  level?: string;
+  message?: string;
+}) {
+  switch (e.code) {
+    case "ECONNREFUSED":
+      return Error(
+        "网络 · 连接被拒绝（ECONNREFUSED）。请核对 SSH 端口和宿主机 sshd 监听状态。",
+      );
+    case "EHOSTUNREACH":
+    case "ENETUNREACH":
+      return Error(
+        "网络 · 目标不可达（" + e.code + "）。请检查 IP、VPN 和路由。",
+      );
+    case "ETIMEDOUT":
+      return Error(
+        "网络 · 连接超时（ETIMEDOUT）。请检查 VPN、防火墙和端口放行规则。",
+      );
+    case "ECONNRESET":
+      return Error(
+        "SSH · 连接被重置（ECONNRESET）。请检查服务端连接限制及 sshd 日志。",
+      );
+  }
+  if (
+    e.level === "client-authentication" ||
+    /authentication methods failed/i.test(e.message || "")
+  )
+    return Error(
+      "SSH 认证 · 服务器未接受登录。请核对 SSH 用户名、密码及服务器是否允许密码登录。",
+    );
+  if (e.level === "client-timeout")
+    return Error(
+      "SSH · 12 秒内未完成连接或握手。请核对网络、SSH 端口和服务端响应。",
+    );
+  if (
+    e.level === "handshake" ||
+    /handshake|key exchange/i.test(e.message || "")
+  )
+    return Error(
+      "SSH 握手 · 协商失败。请确认端口提供 SSH 服务，并检查双方支持的密钥交换和加密算法。",
+    );
+  return Error("SSH · 未能建立会话。请核对 SSH 服务状态和服务端登录日志。");
+}
+
+export function containerFailure(stderr: string, code?: number) {
+  const suffix = Number.isInteger(code) ? "（退出码 " + code + "）" : "";
+  const error = (reason: string, hint: string) =>
+    Error(reason + suffix + "。" + hint);
+  if (
+    /chdir to cwd|working directory|(?:bash|environment): (?:line \d+: )?cd:|invalid mount config/i.test(
+      stderr,
+    )
+  )
+    return error(
+      "项目目录 · 无法进入容器内工作目录",
+      "请核对容器内绝对路径、挂载和目录访问权限。",
+    );
+  if (/no such container|no such object/i.test(stderr))
+    return error(
+      "Docker · 未找到容器",
+      "请在宿主机用 docker ps -a 核对容器名或 ID。",
+    );
+  if (
+    /is not running|is paused|is restarting|container .* stopped/i.test(stderr)
+  )
+    return error(
+      "Docker · 容器未运行、已暂停或正在重启",
+      "请用 docker ps -a 查看容器状态。",
+    );
+  if (
+    /permission denied.*(?:docker|daemon)|docker\.sock.*permission denied|authorization denied/i.test(
+      stderr,
+    )
+  )
+    return error(
+      "Docker · 当前 SSH 用户没有访问权限",
+      "请用相同账号在宿主机运行 docker ps，核对 Docker 套接字权限。",
+    );
+  if (
+    /cannot connect to the docker daemon|is the docker daemon running|docker\.sock.*(?:refused|no such file)/i.test(
+      stderr,
+    )
+  )
+    return error(
+      "Docker · 无法连接守护进程",
+      "请检查宿主机 Docker 服务和套接字。",
+    );
+  if (/docker: (?:command )?not found/i.test(stderr))
+    return error(
+      "宿主机 · 找不到 docker 命令",
+      "请检查 Docker 安装及 SSH 非交互会话的 PATH。",
+    );
+  if (/exec: ["']?bash["']?:|bash: (?:command )?not found/i.test(stderr))
+    return error(
+      "容器 · 无法启动 Bash",
+      "请确认镜像中已安装 bash 且允许执行。",
+    );
+  return error(
+    "容器 · docker exec 执行失败",
+    "请用相同 SSH 账号检查容器状态、项目目录和 Bash 启动脚本。",
+  );
 }
 function connect(r: Remote) {
   return new Promise<Client>((resolve, reject) => {
     const ssh = new Client();
     let mismatch: HostKey | undefined;
-    ssh.on("error", () => {
-      reject(
-        mismatch || Error("SSH 连接或认证失败，请检查地址、端口、账号和密码"),
-      );
+    ssh.on("error", (err) => {
+      reject(mismatch || sshFailure(err));
       ssh.destroy();
     });
     ssh.once("close", () => reject(mismatch || Error("SSH 连接已关闭")));
@@ -87,35 +191,47 @@ async function run(r: Remote, script: string, cwd = "") {
   const ssh = await connect(r);
   try {
     return await new Promise<string>((resolve, reject) => {
-      const fail = () =>
-        reject(
-          Error("容器命令失败，请检查 Docker 权限、容器状态、Bash 和项目目录"),
-        );
       const timer = setTimeout(() => {
-        fail();
+        reject(
+          Error(
+            "容器 · SSH 已连接，但远程命令在 15 秒内未完成。请检查 Docker 响应、Bash 启动脚本和 CodeAgent 启动耗时。",
+          ),
+        );
         ssh.destroy();
       }, 15000);
-      ssh.once("close", () => {
+      function fail(message: string) {
         clearTimeout(timer);
-        fail();
-      });
+        reject(Error(message));
+      }
+      ssh.once("close", () =>
+        fail("SSH · 远程命令完成前连接已断开，请检查网络和服务端日志。"),
+      );
       ssh.exec(docker(r, script, false, cwd), (err, ch) => {
-        if (err) return fail();
+        if (err)
+          return fail(
+            "SSH · 无法打开远程命令通道。请检查账号执行权限和 SSH 会话数限制。",
+          );
         const chunks: Buffer[] = [];
         let size = 0;
-        ch.stderr.resume();
-        ch.on("error", fail)
+        let stderr = "";
+        ch.stderr.on("data", (buf: Buffer) => {
+          if (stderr.length < 8192)
+            stderr += buf.toString("utf8", 0, 8192 - stderr.length);
+        });
+        ch.on("error", () =>
+          fail("SSH · 远程命令通道异常中断，请检查连接稳定性。"),
+        )
           .on("data", (chunk: Buffer) => {
             size += chunk.length;
             if (size > 1000000) {
-              fail();
+              fail("容器 · 命令输出超过 1 MB 限制，请检查启动脚本或结果文件。");
               ssh.destroy();
             } else chunks.push(chunk);
           })
           .on("close", (code: number) => {
             clearTimeout(timer);
             if (code === 0) resolve(Buffer.concat(chunks).toString());
-            else fail();
+            else reject(containerFailure(stderr, code));
           });
         ch.end();
       });
@@ -139,15 +255,35 @@ function login(script: string) {
   );
 }
 export async function probe(r: Remote, cwd: string) {
-  // Discard failed CLI output, but propagate SSH and Docker errors.
-  const version = (flag: string) =>
-    run(r, login(`v=$(codeagent ${flag} 2>&1) && echo "$v" || true`), cwd);
-  const output = await version("--version");
-  try {
-    return parseVersion(output);
-  } catch {
-    return parseVersion(await version("-version"));
+  const attempts: string[] = [];
+  for (const flag of ["--version", "-version"]) {
+    const script =
+      "if ! type -P codeagent >/dev/null; then echo AK_CLI_MISSING; else " +
+      "if v=$(codeagent " +
+      flag +
+      ' 2>&1); then printf "AK_CLI_OK\\n%s\\n" "$v"; else echo AK_CLI_EXIT=$?; fi; fi';
+    const output = await run(r, login(script), cwd);
+    const result = output.match(/^AK_CLI_(MISSING|EXIT=(\d+)|OK)\r?$/m);
+    if (result?.[1] === "MISSING")
+      throw Error(
+        "CodeAgent · 容器内找不到可执行的 codeagent。请在同一容器用 bash -ic 'type -P codeagent' 检查安装和 PATH。",
+      );
+    if (result?.[1] === "OK") {
+      try {
+        return parseVersion(output.slice(result.index! + result[0].length));
+      } catch {
+        attempts.push(flag + " 未返回有效版本号");
+      }
+    } else
+      attempts.push(
+        flag + (result?.[2] ? " 退出码 " + result[2] : " 未执行到版本检测"),
+      );
   }
+  throw Error(
+    "CodeAgent · 版本检测失败（" +
+      attempts.join("，") +
+      "）。请在容器内核对 Bash 初始化脚本和 codeagent -version 输出。",
+  );
 }
 export function remoteFiles(r: Remote, project: string) {
   return {
