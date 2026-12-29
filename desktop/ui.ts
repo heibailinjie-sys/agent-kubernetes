@@ -118,7 +118,7 @@ function home() {
      <p>保持桌面程序运行，查看「活动记录」。确认任务是在首次连接成功后新建的，仓库、创建者和唯一标记匹配。标题示例为「[local-agent] 读取 README 标题」，正文按 SKILL.md 中的模板填写。每个 Agent 依次处理任务，已连接时也可能正在忙。</p>
     </details>
     <details><summary>如何增加 Agent，控制哪些信息会上传？</summary>
-      <p>在主界面点「新增 Agent」，每个 Agent 使用不同的标记。不同 Agent 可并行执行，建议 Windows 和 Linux 合计同时活跃不超过 3 个。</p>
+      <p>在主界面点「新增 Agent」，可从已有 Agent 复制 GitHub 和审查等配置。来源已保存 Token 时默认勾选复用，也可取消或输入新 Token。为新 Agent 单独填写唯一标记、项目目录和连接信息。不同 Agent 可并行执行，建议 Windows 和 Linux 合计同时活跃不超过 3 个。</p>
       <p>点击对应行的齿轮，在「执行、进度与审查」中设置该 Agent 的开关。修改已有配置前，先暂停该 Agent 接单并结束其会话。能查看 Issue 的人都能看到回帖。请核对仓库权限，避免上传敏感信息，切勿把 Token 或密码写进任务。</p>
     </details>
   </div><div class="guide-foot row"><button class="primary push" id="guideAdd">新增 Agent ${icon("arrow")}</button></div>`;
@@ -274,6 +274,7 @@ function home() {
 async function preferences() {
   const data = await req("read");
   const adding = !data.id;
+  const canCopy = adding && data.sources.length > 0;
   const guidance: Record<string, [string, string, string?]> = {
     tag: [
       "唯一标题标记",
@@ -374,7 +375,17 @@ async function preferences() {
     ],
   ];
   content.innerHTML = `<div class="settings"><div class="row"><h1 class="cut">${adding ? "新增 Agent" : "设置 · " + esc(data.tag || data.remote?.container || "Windows 本机")}</h1><button type="button" id="import" class="push">导入旧配置</button></div>
- <form id="prefs"><section class="panel fields"><div class="wide row"><h2>运行环境与项目</h2><button type="button" id="remove" class="push danger" ${adding ? "hidden" : ""}>删除配置</button></div>
+ <form id="prefs">
+ ${
+   canCopy
+     ? `<section class="panel fields">
+   <label class="wide">从已有 Agent 复制配置<select id="source"><option value="">不复制，使用默认配置</option>${data.sources.map((p: any) => `<option value="${esc(p.id)}">${esc([p.tag || "未命名", p.environment, p.repo].filter(Boolean).join(" · "))}</option>`).join("")}</select></label>
+   <label class="wide check" id="reuseBox" hidden><input id="reuse" type="checkbox">复用来源 Agent 的 GitHub Token</label>
+   <small class="wide" id="sourceHint" role="status">可带入 GitHub、轮询、审查和会话偏好。标记、项目目录及 SSH 连接需单独填写。</small>
+ </section>`
+     : ""
+ }
+ <section class="panel fields"><div class="wide row"><h2>运行环境与项目</h2><button type="button" id="remove" class="push danger" ${adding ? "hidden" : ""}>删除配置</button></div>
  <label>运行环境<select id="kind"><option value="local">Windows 本机</option><option value="remote">Linux 容器 · SSH</option></select></label>
  ${field("tag", '<input id="tag" placeholder="[local-agent]">')}
  <div id="connection" class="wide fields">
@@ -451,6 +462,7 @@ async function preferences() {
   const input = (k: string) => el(k) as HTMLInputElement;
   function fill(c: any) {
     for (const k of fields) {
+      if (!Object.hasOwn(c, k)) continue;
       const f = input(k);
       if (f.type === "checkbox") f.checked = !!c[k];
       else f.value = k === "authors" ? c[k].join(", ") : c[k];
@@ -543,25 +555,79 @@ async function preferences() {
   for (const side of ["in", "out"]) {
     const key = "prompt_" + side;
     el("reset_" + side).onclick = () => {
+      templateEdited = true;
       input(key).value = data.rules[key];
       input(key).focus();
     };
   }
   if (data.hasToken) input("token").placeholder = "已加密保存，留空保留原值";
   else el("clearbox").style.display = "none";
+  let sourceId = "";
+  let templateEdited = false;
+  const tokenPlaceholder = input("token").placeholder;
+  function reuseToken() {
+    return !!sourceId && input("reuse").checked && !input("token").value.trim();
+  }
+  if (canCopy) {
+    const source = input("source");
+    source.onchange = async () => {
+      const id = source.value;
+      if (
+        (templateEdited || input("token").value) &&
+        !confirm(
+          "切换来源会替换已填写的 GitHub、审查和会话偏好，并清空手填 Token。保留当前标记、项目目录和连接信息。继续吗？",
+        )
+      ) {
+        source.value = sourceId;
+        return;
+      }
+      const form = el("prefs");
+      form.inert = true;
+      try {
+        const template = await req("template", id);
+        fill(template);
+        sourceId = id;
+        templateEdited = false;
+        input("token").value = "";
+        input("reuse").checked = !!template.hasToken;
+        el("reuseBox").hidden = !template.hasToken;
+        el("sourceHint").textContent = id
+          ? "已带入 GitHub、轮询、审查和会话偏好。请核对授权范围，填写新标记和项目目录。" +
+            (template.hasToken
+              ? "创建后两份配置独立保存。"
+              : "来源未保存 Token，请按需填写。")
+          : "已恢复默认配置。保留当前标记、项目目录和连接信息。";
+        refresh();
+      } catch (e) {
+        source.value = sourceId;
+        toast((e as Error).message);
+      } finally {
+        form.inert = false;
+      }
+    };
+  }
   function refresh() {
     const typed = !!input("token").value.trim();
     const clear = input("clear").checked;
-    const hasToken = typed || (data.hasToken && !clear);
+    const reuse = reuseToken();
+    if (canCopy) {
+      input("reuse").disabled = typed;
+      input("token").placeholder = reuse
+        ? "留空复用来源 Token，填写新值则替换"
+        : tokenPlaceholder;
+    }
+    const hasToken = typed || reuse || (data.hasToken && !clear);
     el("tokenState").textContent =
       "GitHub Token · " +
       (typed
         ? "待保存"
-        : clear
-          ? "保存时清除"
-          : data.hasToken
-            ? "已加密保存"
-            : "未设置");
+        : reuse
+          ? "将复用来源 Token"
+          : clear
+            ? "保存时清除"
+            : data.hasToken
+              ? "已加密保存"
+              : "未设置");
     const missing = Object.keys(data.requiredForWatch).filter((k) => {
       const f = input(k);
       const empty =
@@ -582,11 +648,28 @@ async function preferences() {
           : "监听配置已填齐，保存后生效";
   }
   refresh();
-  el("prefs").oninput = refresh;
+  el("prefs").oninput = (event) => {
+    const key = (event.target as HTMLElement).id;
+    if (
+      fields.includes(key) &&
+      !["tag", "project", "auto", "debug"].includes(key)
+    )
+      templateEdited = true;
+    refresh();
+  };
   el("cancel").onclick = () => window.close();
   el("import").onclick = async () => {
     const c = await req("import");
     if (c) {
+      if (canCopy) {
+        sourceId = "";
+        input("source").value = "";
+        input("reuse").checked = false;
+        el("reuseBox").hidden = true;
+        el("sourceHint").textContent =
+          "已导入旧配置，未复用其他 Agent 的 Token。";
+        templateEdited = true;
+      }
       fill(c);
       refresh();
       toast("已填入配置，请核对后保存");
@@ -620,6 +703,7 @@ async function preferences() {
     try {
       await req("save", {
         ...c,
+        copyTokenFrom: reuseToken() ? sourceId : undefined,
         id: data.id,
         remote: useRemote() ? target() : undefined,
         password: useRemote() ? input("password").value : "",

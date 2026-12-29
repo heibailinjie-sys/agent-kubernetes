@@ -50,6 +50,22 @@ export function restoreConfig(saved?: Partial<Config>): Config {
     ]),
   ) as Config;
 }
+// Only transfer settings that are independent of the target machine.
+export function profileTemplate(c: Config) {
+  return {
+    repo: c.repo,
+    authors: [...c.authors],
+    scope: c.scope,
+    poll: c.poll,
+    review_timeout: c.review_timeout,
+    review_in: c.review_in,
+    review_out: c.review_out,
+    prompt_in: c.prompt_in,
+    prompt_out: c.prompt_out,
+    browser: c.browser,
+    show_thought: c.show_thought,
+  };
+}
 export const requiredForWatch = {
   repo: "仓库",
   tag: "标题标记",

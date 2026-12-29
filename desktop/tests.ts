@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   restoreConfig,
+  profileTemplate,
   defaults,
   missingForWatch,
   decision,
@@ -1423,4 +1424,40 @@ test("Agent 配置独立恢复，未保存的字段使用默认值", () => {
     ...defaults,
     debug: true,
   });
+});
+
+test("新增 Agent 复制 GitHub 和审查配置，排除目标身份、凭据与自动启动", () => {
+  const source = {
+    ...cfg,
+    poll: 37,
+    review_timeout: 68,
+    review_in: false,
+    prompt_out: "保留指标",
+    debug: true,
+    auto: true,
+    secret: "private",
+    password: "private",
+    remote: { host: "private" },
+  };
+  const copy = profileTemplate(source);
+  assert.deepEqual(copy, {
+    repo: source.repo,
+    authors: source.authors,
+    scope: source.scope,
+    poll: 37,
+    review_timeout: 68,
+    review_in: false,
+    review_out: source.review_out,
+    prompt_in: source.prompt_in,
+    prompt_out: "保留指标",
+    browser: source.browser,
+    show_thought: source.show_thought,
+  });
+  copy.authors.push("extra");
+  assert.deepEqual(source.authors, ["test"]);
+  const next = settings(copy);
+  assert.equal(next.tag, "");
+  assert.equal(next.project, "");
+  assert.equal(next.debug, false);
+  assert.equal(next.auto, false);
 });

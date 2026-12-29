@@ -16,7 +16,9 @@ Windows x64 桌面应用，用于管理 CodeAgent 交互终端和 GitHub Issue �
 
 Windows 桌面端负责监听、显示终端和回帖。点击主界面「新增 Agent」选择 Windows 本机或 Linux 容器。点击已有 Agent 右侧的齿轮可打开该 Agent 的独立配置窗口。新增和编辑窗口可同时打开，保存时只更新对应的 Agent。
 
-1. 每个 Agent 使用唯一的标记，例如 `[local-agent]`、`[linux-1]`。新增时从默认配置开始，分别填写项目、派单仓库、允许派单的账号和授权范围。每个 Agent 单独保存凭据。编辑时 Token 留空可保留该 Agent 原来的 Token。
+1. 每个 Agent 使用唯一的标记，例如 `[local-agent]`、`[linux-1]`。新增时可从默认配置开始，或在「从已有 Agent 复制配置」中选择来源。后者带入派单仓库、允许派单的账号、项目授权范围、轮询间隔、审查开关与规则、审查超时、自动打开窗口和 Thought 摘录偏好。请核对新环境的授权范围。标题标记、项目目录、SSH 信息、自动监听和 Debug 不随来源复制。
+
+   如果来源已保存 GitHub Token，默认勾选复用。可以取消勾选或直接填写新 Token。创建时桌面程序复制加密保存的 Token，输入框不回显原值。之后各自修改或清除本地配置互不影响。若在 GitHub 撤销共用的 Token，使用它的 Agent 都需要更新。
 2. 选 Linux 容器后，填写宿主机 IP、SSH 端口（默认 22）、用户名、密码、容器名，以及容器中的绝对项目路径（如 `/workspace/project`）。容器须已运行，SSH 用户能直接执行 docker exec，无需 sudo。应用不会启动或停止容器。
 3. 点击「测试连接」。首次登录需通过可信渠道向管理员核对 SHA256 主机指纹，确认后才发送密码。测试通过后保存。主机指纹发生变化时拒绝连接。请先核实变更原因，再重新配置主机。密码使用 Electron safeStorage 加密保存，不放进命令、终端或 GitHub 回帖。当前支持 SSH 密码认证，不支持跳板机、MFA 和密钥认证。
 4. 每个容器要有 Bash、可用的 /proc、常见 Linux 工具和可执行的 codeagent。使用容器默认用户的认证。先通过登录 Bash 查找命令，找不到时尝试交互式 Bash。测试先运行 `codeagent --version`，未取得有效版本时再尝试 `codeagent -version`，支持 `1.2616.02` 和 `1.2615.02.05 (CodeAgentCLI)` 等输出。执行和手动会话在指定目录中运行，独立审查在容器 /tmp 中启动。结果在容器中的项目输出目录生成，Windows 通过 SSH 读取 final.md，无需共享盘。

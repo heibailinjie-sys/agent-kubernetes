@@ -23,6 +23,7 @@ import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import {
   restoreConfig,
+  profileTemplate,
   missingForWatch,
   requiredForWatch,
   settings,
@@ -48,6 +49,7 @@ type Profile = {
 let db: DatabaseSync,
   profiles: Profile[] = [];
 const settingsPrefix = "settings:";
+const copySources = new WeakMap<BrowserWindow, Profile>();
 let exiting = false,
   quitReady = false;
 const home = join(homedir(), ".codeagent-bridge");
@@ -398,8 +400,30 @@ function setup() {
           w.close();
           return;
         }
-        case "read": {
+        case "template": {
+          if (profile) throw Error("仅新增 Agent 时可以复制配置");
+          copySources.delete(w);
+          if (!arg) return profileTemplate(defaults);
+          const source = getProfile(arg);
+          copySources.set(w, source);
           return {
+            ...profileTemplate(source.config),
+            hasToken: !!source.secret,
+          };
+        }
+        case "read": {
+          copySources.delete(w);
+          return {
+            sources: profile
+              ? []
+              : profiles.map((p) => ({
+                  id: p.id,
+                  tag: p.config.tag,
+                  repo: p.config.repo,
+                  environment: p.remote
+                    ? "Linux · " + p.remote.host + " / " + p.remote.container
+                    : "PC · " + p.config.project,
+                })),
             ...(profile?.config ?? defaults),
             id: profile?.id ?? "",
             remote: profile?.remote,
@@ -483,11 +507,26 @@ function setup() {
             throw Error("每个 Agent 必须使用不同的标题标记");
           if (arg.clear && arg.token?.trim())
             throw Error("请取消清除选项后再更新 Token");
+          let inherited = "";
+          if (arg.copyTokenFrom && !arg.token?.trim() && !arg.clear) {
+            const source = copySources.get(w);
+            if (
+              old ||
+              !source ||
+              source.id !== arg.copyTokenFrom ||
+              !profiles.includes(source) ||
+              !source.secret
+            )
+              throw Error(
+                "来源 Agent 已变更或不可用，请重新选择来源或填写新 Token",
+              );
+            inherited = source.secret;
+          }
           const secret = arg.clear
             ? ""
             : arg.token?.trim()
               ? encrypt(arg.token.trim())
-              : old?.secret || "";
+              : old?.secret || inherited;
           const missing = missingForWatch(next, !!secret);
           if (next.auto && missing.length)
             throw Error("自动监听还缺少 " + missing.join("、"));
