@@ -339,17 +339,12 @@ function setup() {
     if (key === "home") {
       if (op === "list")
         return {
-          switches: switches(),
           profiles: profiles.map(summary),
           agents: [...agents.values()]
             .filter((a) => !a.closed)
             .map((a) => a.publicInfo()),
           logs,
         };
-      if (op === "switch") {
-        changeSwitch(arg.name, arg.enabled);
-        return;
-      }
       if (op === "open") {
         if (arg === "settings" || agents.has(arg)) open(arg);
         return;
@@ -405,6 +400,9 @@ function setup() {
     }
     if (key === "settings") {
       switch (op) {
+        case "switch":
+          changeSwitch(arg.name, arg.enabled);
+          return;
         case "version":
           try {
             return { version: (await checkCodeAgent(arg === true)).version };

@@ -7,6 +7,7 @@ const el = (id: string) => document.getElementById(id)!;
 const content = el("app"),
   route = location.hash.slice(1);
 const icons: Record<string, string> = {
+  book: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
   logo: "M4 6l8-4 8 4-8 4-8-4zm0 6 8 4 8-4M4 17l8 4 8-4",
   gear: "M9 4l1-2h4l1 2 2 1 2-.3 2 3.6-1.5 1.6v4l1.5 1.6-2 3.6-2-.3-2 1-1 2h-4l-1-2-2-1-2 .3-2-3.6 1.5-1.6v-4L3 8.3l2-3.6 2 .3z M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
   plus: "M5 12h14M12 5v14",
@@ -79,73 +80,62 @@ function events(items: string[]) {
     .join("");
 }
 function home() {
-  const options = [
-    ["browser", "自动打开执行窗口", "收到 Issue 任务后自动显示执行终端。"],
-    [
-      "show_thought",
-      "Thought 摘录",
-      "新任务自动展开 Ctrl+O，向 GitHub 进度评论发送最多 320 字符的可见 Thought，可能包含内部信息。",
-    ],
-    [
-      "debug",
-      "Debug 快照",
-      "将当前终端可见文本附到 GitHub 进度和最终报告。即使关闭 Thought 摘录也可能包含对话、路径和敏感信息。",
-    ],
-    [
-      "review_in",
-      "入站审查",
-      "执行前检查任务。关闭后，符合派单规则的任务将直接执行。",
-    ],
-    [
-      "review_out",
-      "出站审查",
-      "发布前检查评论。关闭后只做本地脱敏，可能遗漏敏感信息。",
-    ],
-  ];
   content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div>
-  <span class="push sub" id="exportCount"></span><button id="skill" disabled title="导出全部已连接且心跳有效的 Agent">导出 Skill</button><button class="bare" id="settings">${icon("gear")} 设置</button></header>
+  <span class="push sub" id="exportCount"></span><button id="skill" disabled title="导出全部已连接且心跳有效的 Agent">导出 Skill</button><button id="help" aria-haspopup="dialog">${icon("book", 18)} 使用说明</button><button class="bare" id="settings">${icon("gear")} 设置</button></header>
   <div class="content"><div class="row"><h2>已注册 Agent</h2><span id="total" class="count"></span><button id="startAll" class="push">全部开始监听</button></div>
   <div id="targets"></div>
-  <section class="panel common"><div class="row"><b>全部 Agent 共用</b>${options.map(([key, label, hint]) => `<label class="check" title="${esc(hint)}"><input disabled type="checkbox" id="${key}">${label}</label>`).join("")}</div><div id="missing" role="status"></div></section>
   <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
  <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>已启动</span><span></span></div><div id="rows"></div></section>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
   let filter = "all",
     last: any;
-  const pending = new Set<string>();
   const prefs = () => req("open", "settings");
   el("settings").onclick = prefs;
+  const guide = document.createElement("dialog");
+  guide.id = "guide";
+  guide.setAttribute("aria-labelledby", "guideTitle");
+  guide.innerHTML = `<div class="row guide-head"><h1 id="guideTitle">使用说明</h1><button class="bare push" id="closeGuide" aria-label="关闭使用说明" autofocus>关闭 ✕</button></div>
+  <div class="guide-body" tabindex="0" role="region" aria-label="操作步骤">
+    <p>用这台电脑管理 Windows 本机或 Linux 容器里的 CodeAgent。你可以直接操作终端，也可以让 GPT 通过 GitHub Issue（任务单）派发实验。</p>
+    <div class="guide-flow">
+      <div><b>GPT</b><span>拆解任务，验收结果</span></div><span>↔</span>
+      <div><b>GitHub Issue</b><span>保存任务和回帖</span></div><span>↔</span>
+      <div><b>桌面程序与 Agent</b><span>接单、执行、回报</span></div>
+    </div>
+    <h2>先启动一个会话</h2>
+    <p>在实际执行任务的环境里安装并登录 CodeAgent。打开「设置」，选择 Windows 本机和项目目录，或选择 Linux 容器，填写宿主机 SSH 信息、容器名和容器内项目路径，核对指纹并测试连接。保存后点击该行的「新建会话」。手动使用无需配置 GitHub。</p>
+    <h2>让 GPT 派发第一张任务单</h2>
+    <ol>
+      <li><b>设置接单规则。</b>在设置里给 Agent 一个唯一标记，例如 <code>[local-agent]</code>。填写派单仓库（如 <code>team/project</code>）、允许创建任务的 GitHub 登录名、项目授权范围和对该仓库有 Issues 读写权限的 Token。字段旁的问号有填写示例。</li>
+      <li><b>保存并开始监听。</b>点击对应行的「开始监听」，等状态变为「已连接」。程序会定期检查新 Issue。自动创建的在线状态单用于更新心跳，请保留它，另开任务单。</li>
+      <li><b>把派单规则交给 GPT。</b>点击「导出 Skill」，将生成的 SKILL.md 提供给已连接 GitHub 且能创建 Issue 的 GPT。文件包含全部在线 Agent 的标记、仓库和授权范围。配置变化后重新导出。</li>
+      <li><b>先试一个只读任务。</b>把下方标记换成自己的，再把这段话发给 GPT。请确保授权范围允许读取 README。
+      <blockquote>请按 SKILL.md 给 [local-agent] 派一张任务单。只读取项目根目录的 README.md，回复第一行标题。文件不存在就说明原因。不要修改源码。</blockquote></li>
+    </ol>
+    <p>任务开始后，点击主界面的会话可看执行过程。到原 Issue 查看进度和最终回复，再让 GPT 检查结果。关闭终端窗口会保留会话，「暂停接单」也会让已开始的任务继续执行。</p>
+    <details><summary>没有接到任务时，先检查什么？</summary>
+     <p>保持桌面程序运行，查看「活动记录」。确认任务是在首次连接成功后新建的，仓库、创建者和唯一标记匹配。标题示例为「[local-agent] 读取 README 标题」，正文按 SKILL.md 中的模板填写。每个 Agent 依次处理任务，已连接时也可能正在忙。</p>
+    </details>
+    <details><summary>如何增加 Agent，控制哪些信息会上传？</summary>
+      <p>在「设置」中点「新增 Agent」，每个 Agent 使用不同的标记。不同 Agent 可并行执行，建议 Windows 和 Linux 合计同时活跃不超过 3 个。</p>
+      <p>「设置 → 全局设置」中的审查、Thought 摘录和 Debug 快照开关影响全部 Agent。能查看 Issue 的人都能看到回帖。请核对仓库权限，避免上传敏感信息，切勿把 Token 或密码写进任务。</p>
+    </details>
+  </div><div class="guide-foot row"><button class="primary push" id="guideSettings">打开设置 ${icon("arrow")}</button></div>`;
+  content.append(guide);
+  el("help").onclick = () => {
+    guide.showModal();
+    guide.querySelector(".guide-body")!.scrollTop = 0;
+  };
+  el("closeGuide").onclick = () => guide.close();
+  el("guideSettings").onclick = () => {
+    guide.close();
+    void prefs();
+  };
   el("skill").onclick = async () => {
     const n = await req("skill");
     if (n) toast("已导出 " + n + " 个在线 Agent，请核对授权范围后再分享");
   };
-  for (const [name, label, hint] of options) {
-    const box = el(name) as HTMLInputElement;
-    box.onchange = async () => {
-      const enabled = box.checked;
-      const sensitive = enabled
-        ? ["debug", "show_thought"].includes(name)
-        : name.startsWith("review_");
-      if (
-        sensitive &&
-        !confirm(`确认对全部 Agent ${enabled ? "开启" : "关闭"}${label}？
-${hint}
-涉及仓库：${[...new Set(last.profiles.map((p: any) => p.repo).filter(Boolean))].join("、") || "尚未设置"}`)
-      ) {
-        box.checked = !enabled;
-        return;
-      }
-      pending.add(name);
-      box.disabled = true;
-      try {
-        await req("switch", { name, enabled });
-      } finally {
-        pending.delete(name);
-        await update();
-      }
-    };
-  }
   const busy = new Set<string>();
   async function action(id: string, op: string) {
     const key = id + op;
@@ -210,19 +200,6 @@ ${hint}
     start.disabled = !d.profiles.some(
       (p: any) => !p.watch && !p.starting && !p.missing.length,
     );
-    for (const [name] of options) {
-      if (pending.has(name)) continue;
-      const box = el(name) as HTMLInputElement;
-      box.disabled = false;
-      box.checked = d.switches[name];
-    }
-    el("missing").textContent = [
-      !d.switches.review_in && "入站审查已关闭",
-      !d.switches.review_out && "出站审查已关闭",
-      d.switches.debug && "Debug 已开启，终端快照将上传至 GitHub",
-    ]
-      .filter(Boolean)
-      .join(" · ");
     const targets = d.profiles
       .map((p: any) => {
         const id = esc(p.id),
@@ -378,8 +355,35 @@ async function preferences(profileId?: string, adding = false) {
       </div>${control}
     </div>`;
   }
-  content.innerHTML = `<form id="prefs"><div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
- <section class="panel fields"><div class="wide row"><h2>已保存的 Agent</h2><button type="button" id="add" class="push">＋ 新增 Agent</button></div>
+  const options = [
+    ["browser", "自动打开执行窗口", "收到 Issue 任务后自动显示执行终端。"],
+    [
+      "show_thought",
+      "Thought 摘录",
+      "新任务自动展开 Ctrl+O，向 GitHub 进度评论发送最多 320 字符的可见 Thought，可能包含内部信息。",
+    ],
+    [
+      "debug",
+      "Debug 快照",
+      "将当前终端可见文本附到 GitHub 进度和最终报告。即使关闭 Thought 摘录也可能包含对话、路径和敏感信息。",
+    ],
+    [
+      "review_in",
+      "入站审查",
+      "执行前检查任务。关闭后，符合派单规则的任务将直接执行。",
+    ],
+    [
+      "review_out",
+      "出站审查",
+      "发布前检查评论。关闭后只做本地脱敏，可能遗漏敏感信息。",
+    ],
+  ];
+  content.innerHTML = `<div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
+ <details class="panel common">
+   <summary>全局设置 <span>适用于全部 Agent · 修改后自动保存</span></summary>
+   ${options.map(([key, label, hint]) => `<label class="check"><input type="checkbox" id="${key}"><span><b>${label}</b><small>${hint}</small></span></label>`).join("")}
+ </details>
+ <form id="prefs"><section class="panel fields"><div class="wide row"><h2>已保存的 Agent</h2><button type="button" id="add" class="push">＋ 新增 Agent</button></div>
  <div class="wide" id="profiles"></div>
  <div class="wide row"><h2 id="editing"></h2><button type="button" id="remove" class="push danger">删除配置</button></div>
  ${adding ? '<small class="wide">这是新增草稿。已沿用来源 Agent 的 GitHub 和审查设置，请核对授权范围。保存后会增加一条配置，原 Agent 保留。</small>' : ""}
@@ -412,8 +416,38 @@ async function preferences(profileId?: string, adding = false) {
  <b>出站审查规则</b>
  <button class="push" type="button" id="reset_out">恢复出站默认</button>
  ${field("prompt_out", '<textarea id="prompt_out" rows="5" maxlength="2000"></textarea>', true)}
- <small class="wide">每条提示词最多 2000 字符。审查、Debug 和进度开关由主界面统一管理。</small></section></div>
- <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
+ <small class="wide">每条提示词最多 2000 字符。审查、Debug 和进度开关在本页顶部的「全局设置」中。</small></section>
+ <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form></div>`;
+  for (const [name, label, hint] of options) {
+    const box = el(name) as HTMLInputElement;
+    box.checked = data[name];
+    box.onchange = async () => {
+      const enabled = box.checked;
+      const sensitive = enabled
+        ? ["debug", "show_thought"].includes(name)
+        : name.startsWith("review_");
+      if (
+        sensitive &&
+        !confirm(`确认对全部 Agent ${enabled ? "开启" : "关闭"}${label}？
+${hint}
+涉及仓库：${[...new Set(data.profiles.map((p: any) => p.repo).filter(Boolean))].join("、") || "尚未设置"}`)
+      ) {
+        box.checked = !enabled;
+        return;
+      }
+
+      box.disabled = true;
+      try {
+        await req("switch", { name, enabled });
+        toast("已保存，适用于所有 Agent");
+      } catch (error) {
+        box.checked = !enabled;
+        toast((error as Error).message);
+      } finally {
+        box.disabled = false;
+      }
+    };
+  }
   let activeTip: HTMLElement | undefined;
   const closeTip = () => {
     if (activeTip) activeTip.hidden = true;
