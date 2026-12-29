@@ -147,7 +147,7 @@ header {
 .source {
   padding: 18px 22px;
   gap: 15px;
-  margin-bottom: 27px;
+  margin-bottom: 0;
 }
 .sq {
   display: grid;
@@ -496,21 +496,89 @@ aside {
 #ready {
   white-space: normal;
 }
-#targets {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin: 10px 0 16px;
+[hidden] {
+  display: none !important;
 }
-#targets button {
+#targets {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.source {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+.platform {
+  font-size: 12px;
+  font-weight: 600;
+  color: #384fb9;
+  background: #edf1ff;
+  padding: 3px 8px;
+  border-radius: 5px;
+}
+.target-title {
   flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.target-title h2,
+.location,
+#profiles button {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.location {
+  color: #425679;
+  font-size: 13px;
+}
+.target-state {
+  text-align: right;
+  max-width: 190px;
+}
+.target-state .pill {
   white-space: normal;
   overflow-wrap: anywhere;
+  text-align: left;
 }
-#targets .chosen {
-  border-color: #526ce3;
-  background: #eff3ff;
-  color: #243eb2;
+.target-state small:empty {
+  display: none;
+}
+.actions {
+  gap: 6px;
+}
+.actions .bare {
+  padding: 7px;
+}
+.common {
+  padding: 14px 20px;
+  font-size: 13px;
+}
+.common .row {
+  flex-wrap: wrap;
+  gap: 12px 22px;
+}
+.warn {
+  color: #924508;
+}
+#profiles {
+  display: grid;
+  gap: 6px;
+}
+#profiles button {
+  justify-content: space-between;
+  text-align: left;
+  padding: 8px 12px;
+}
+#profiles span {
+  font-weight: 400;
+  color: var(--muted);
+  text-align: right;
+}
+#profiles [aria-pressed="true"] {
+  border-color: var(--blue);
+  color: var(--blue);
+  background: #f3f5ff;
 }
 .settings select {
   min-width: 0;

@@ -41,6 +41,16 @@ export const defaults: Config = {
   auto: false,
   poll: 10,
 };
+// Reconcile older profiles without enabling new disclosures or weakening review.
+export function commonSwitches(configs: Config[]) {
+  return {
+    debug: configs.every((c) => c.debug),
+    show_thought: configs.every((c) => c.show_thought),
+    browser: configs.every((c) => c.browser),
+    review_in: configs.some((c) => c.review_in),
+    review_out: configs.some((c) => c.review_out),
+  };
+}
 export const requiredForWatch = {
   repo: "仓库",
   tag: "标题标记",

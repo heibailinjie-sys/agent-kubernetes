@@ -22,6 +22,7 @@ import { readFileSync, writeFileSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import {
+  commonSwitches,
   missingForWatch,
   requiredForWatch,
   settings,
@@ -214,6 +215,7 @@ async function listen(p: Profile) {
     const sys = system(p);
     if (!sys.files) await checkCodeAgent();
     if (exiting) return;
+    Object.assign(c, switches());
     const b = new Bridge(c, decrypt(p.secret), home, sys, (url, init) =>
       net.fetch(String(url), init),
     );
@@ -243,6 +245,26 @@ function persist(next: Profile[]) {
   );
   profiles = next;
 }
+function switches() {
+  return commonSwitches(profiles.map((p) => p.config));
+}
+function changeSwitch(name: string, enabled: boolean) {
+  if (!Object.hasOwn(switches(), name) || typeof enabled !== "boolean")
+    throw Error("未知的共享开关");
+  const change = { [name]: enabled };
+  // Keep live Profile references used by listeners and in-flight starts.
+  const before = profiles.map((p) => ({
+    [name]: p.config[name as keyof Config],
+  }));
+  profiles.forEach((p) => Object.assign(p.config, change));
+  try {
+    persist(profiles);
+  } catch (error) {
+    profiles.forEach((p, i) => Object.assign(p.config, before[i]));
+    throw error;
+  }
+  for (const p of profiles) if (p.bridge) Object.assign(p.bridge.cfg, change);
+}
 function summary(p: Profile) {
   const c = p.config,
     bridge = p.bridge;
@@ -251,9 +273,10 @@ function summary(p: Profile) {
     kind: p.remote ? "Linux 容器" : "Windows 本机",
     canExport: !!bridge?.canExport,
     onlineIssue: bridge?.presence.number,
-    debug: c.debug,
-    reviewIn: c.review_in,
-    reviewOut: c.review_out,
+    location: p.remote
+      ? p.remote.host + ":" + p.remote.port + " · " + p.remote.container
+      : "",
+    starting: !!p.starting,
     missing: missingForWatch(c, !!p.secret),
     repo: c.repo,
     project: c.project,
@@ -316,52 +339,54 @@ function setup() {
     if (key === "home") {
       if (op === "list")
         return {
+          switches: switches(),
           profiles: profiles.map(summary),
           agents: [...agents.values()]
             .filter((a) => !a.closed)
             .map((a) => a.publicInfo()),
           logs,
         };
+      if (op === "switch") {
+        changeSwitch(arg.name, arg.enabled);
+        return;
+      }
       if (op === "open") {
         if (arg === "settings" || agents.has(arg)) open(arg);
         return;
       }
+      if (op === "skill") {
+        const group = profiles.filter((x) => x.bridge?.canExport);
+        const current = group.map((x) => x.bridge!);
+        if (!group.length || current.some((b) => !b?.canExport))
+          throw Error("请等待监听成功");
+        const result = await dialog.showSaveDialog(w, {
+          defaultPath: "SKILL.md",
+          filters: [{ name: "Markdown", extensions: ["md"] }],
+        });
+        if (!result.filePath) return false;
+        if (
+          profiles.filter((x) => x.bridge?.canExport).length !== group.length ||
+          group.some((x, i) => x.bridge !== current[i] || !current[i].canExport)
+        )
+          throw Error("监听已变化，请重新导出");
+        const doc = current[0].exportSkill(current);
+        if (group.some((x) => x.password && doc.includes(decrypt(x.password))))
+          throw Error("授权范围包含与 SSH 密码相同的文本，请核对设置");
+        writeFileSync(result.filePath, doc, "utf8");
+        log("已导出协作 Skill");
+        return group.length;
+      }
       const p = getProfile(arg);
-      selected = p.id;
       const bridge = p.bridge;
       switch (op) {
         case "configure":
+          selected = p.id;
+          if (windows.has("settings"))
+            windows
+              .get("settings")!
+              .webContents.send("frame", { configure: p.id });
           open("settings");
           return;
-        case "allSkills":
-        case "skill": {
-          const group =
-            op === "allSkills"
-              ? profiles.filter((x) => x.bridge?.canExport)
-              : [p];
-          const current = group.map((x) => x.bridge!);
-          if (!group.length || current.some((b) => !b?.canExport))
-            throw Error("请等待监听成功");
-          const result = await dialog.showSaveDialog(w, {
-            defaultPath: "SKILL.md",
-            filters: [{ name: "Markdown", extensions: ["md"] }],
-          });
-          if (!result.filePath) return false;
-          if (
-            group.some(
-              (x, i) => x.bridge !== current[i] || !current[i].canExport,
-            )
-          )
-            throw Error("监听已变化，请重新导出");
-          const doc = current[0].exportSkill(current);
-          if (
-            group.some((x) => x.password && doc.includes(decrypt(x.password)))
-          )
-            throw Error("授权范围包含与 SSH 密码相同的文本，请核对设置");
-          writeFileSync(result.filePath, doc, "utf8");
-          log("已导出协作 Skill");
-          return true;
-        }
         case "start":
           await listen(p);
           return;
@@ -440,7 +465,28 @@ function setup() {
         case "save": {
           const old = arg.id ? getProfile(arg.id) : undefined;
           if (old) assertEditable(old);
-          const next = settings(arg, !!arg.remote);
+          const next = settings({ ...arg, ...switches() }, !!arg.remote);
+          if (
+            next.debug &&
+            next.repo &&
+            (!old ||
+              old.config.repo !== next.repo ||
+              !arg.id ||
+              old.config.tag !== next.tag)
+          ) {
+            const choice = dialog.showMessageBoxSync(w, {
+              type: "warning",
+              buttons: ["取消", "保存配置"],
+              defaultId: 0,
+              cancelId: 0,
+              message: "所有 Agent 已开启 Debug",
+              detail:
+                "该 Agent 将在 " +
+                next.repo +
+                " 的任务评论中上传可见终端文本，可能包含敏感信息。",
+            });
+            if (!choice) return false;
+          }
           const remote = arg.remote ? endpoint(arg.remote) : undefined;
           if (
             profiles.some(
@@ -561,6 +607,8 @@ async function init() {
       ]),
     ),
   }));
+  const shared = switches();
+  for (const p of profiles) Object.assign(p.config, shared);
   selected = profiles[0].id;
   if (profiles.some((p) => !p.remote))
     void checkCodeAgent().catch((e) => log(e.message));

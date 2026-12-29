@@ -79,56 +79,106 @@ function events(items: string[]) {
     .join("");
 }
 function home() {
-  content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div><button class="push bare" id="skill" disabled>导出当前 Skill</button><button class="bare" id="settings">${icon("gear")} 设置</button><button class="primary" id="create">${icon("plus")} 新建会话</button></header>
- <div class="content"><div class="row"><h2>已注册 Agent</h2><button id="allSkills" class="push">导出全部在线 Agent</button><button id="startAll">全部开始监听</button></div><div id="targets"></div><section class="panel source row"><div class="sq">${icon("repo", 22)}</div><div class="slim"><h2 id="repo" class="cut"></h2><small id="path" class="cut"></small></div><span id="listener" class="pill push"></span><button id="listen">开始监听</button></section>
- <div id="missing" role="status"></div><div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
+  const options = [
+    ["browser", "自动打开执行窗口", "收到 Issue 任务后自动显示执行终端。"],
+    [
+      "show_thought",
+      "Thought 摘录",
+      "新任务自动展开 Ctrl+O，向 GitHub 进度评论发送最多 320 字符的可见 Thought，可能包含内部信息。",
+    ],
+    [
+      "debug",
+      "Debug 快照",
+      "将当前终端可见文本附到 GitHub 进度和最终报告。即使关闭 Thought 摘录也可能包含对话、路径和敏感信息。",
+    ],
+    [
+      "review_in",
+      "入站审查",
+      "执行前检查任务。关闭后，符合派单规则的任务将直接执行。",
+    ],
+    [
+      "review_out",
+      "出站审查",
+      "发布前检查评论。关闭后只做本地脱敏，可能遗漏敏感信息。",
+    ],
+  ];
+  content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div>
+  <span class="push sub" id="exportCount"></span><button id="skill" disabled title="导出全部已连接且心跳有效的 Agent">导出 Skill</button><button class="bare" id="settings">${icon("gear")} 设置</button></header>
+  <div class="content"><div class="row"><h2>已注册 Agent</h2><span id="total" class="count"></span><button id="startAll" class="push">全部开始监听</button></div>
+  <div id="targets"></div>
+  <section class="panel common"><div class="row"><b>全部 Agent 共用</b>${options.map(([key, label, hint]) => `<label class="check" title="${esc(hint)}"><input disabled type="checkbox" id="${key}">${label}</label>`).join("")}</div><div id="missing" role="status"></div></section>
+  <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
  <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>已启动</span><span></span></div><div id="rows"></div></section>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
   let filter = "all",
     last: any;
-  let selected = "";
-  const prefs = () => req("configure", selected);
-  el("targets").onclick = (e) => {
-    const b = (e.target as Element).closest("button");
-    if (b?.dataset.profile) {
-      selected = b.dataset.profile;
-      render(last);
-    }
-  };
-  el("allSkills").onclick = async () => {
-    if (await req("allSkills", selected))
-      toast("已导出在线 Agent 的协作指南，分享前请核对范围");
-  };
-  el("startAll").onclick = async () => {
-    const jobs = last.profiles
-      .filter((p: any) => !p.watch)
-      .map((p: any) =>
-        req("start", p.id).catch((e) => toast(p.tag + " " + e.message)),
-      );
-    await Promise.all(jobs);
-  };
+  const pending = new Set<string>();
+  const prefs = () => req("open", "settings");
   el("settings").onclick = prefs;
   el("skill").onclick = async () => {
-    if (await req("skill", selected))
-      toast("已导出 SKILL.md，请核对授权范围后再分享");
+    const n = await req("skill");
+    if (n) toast("已导出 " + n + " 个在线 Agent，请核对授权范围后再分享");
   };
-  el("listen").onclick = () =>
-    last?.profiles.some(
-      (p: any) => p.id === selected && (p.watch || !p.missing.length),
-    )
-      ? req("listen", selected)
-      : prefs();
-  el("create").onclick = async () => {
-    if (!last?.profiles.find((p: any) => p.id === selected)?.project)
-      return prefs();
-    const b = el("create") as HTMLButtonElement;
-    b.disabled = true;
+  for (const [name, label, hint] of options) {
+    const box = el(name) as HTMLInputElement;
+    box.onchange = async () => {
+      const enabled = box.checked;
+      const sensitive = enabled
+        ? ["debug", "show_thought"].includes(name)
+        : name.startsWith("review_");
+      if (
+        sensitive &&
+        !confirm(`确认对全部 Agent ${enabled ? "开启" : "关闭"}${label}？
+${hint}
+涉及仓库：${[...new Set(last.profiles.map((p: any) => p.repo).filter(Boolean))].join("、") || "尚未设置"}`)
+      ) {
+        box.checked = !enabled;
+        return;
+      }
+      pending.add(name);
+      box.disabled = true;
+      try {
+        await req("switch", { name, enabled });
+      } finally {
+        pending.delete(name);
+        await update();
+      }
+    };
+  }
+  const busy = new Set<string>();
+  async function action(id: string, op: string) {
+    const key = id + op;
+    if (busy.has(key)) return;
+    busy.add(key);
     try {
-      await req("new", selected);
+      await req(op, id);
     } finally {
-      b.disabled = false;
+      busy.delete(key);
     }
+  }
+  el("targets").onclick = async (e) => {
+    const button = (e.target as Element).closest<HTMLButtonElement>(
+      "button[data-op]",
+    );
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await action(button.dataset.profile!, button.dataset.op!);
+    } finally {
+      button.disabled = false;
+      await update();
+    }
+  };
+  el("startAll").onclick = async () => {
+    await Promise.all(
+      last.profiles
+        .filter((p: any) => !p.watch && !p.starting && !p.missing.length)
+        .map((p: any) =>
+          action(p.id, "start").catch((e) => toast(p.tag + " " + e.message)),
+        ),
+    );
+    await update();
   };
   document.querySelectorAll<HTMLButtonElement>(".tabs button").forEach(
     (b) =>
@@ -146,69 +196,60 @@ function home() {
   };
   function render(snapshot: any) {
     if (!snapshot) return;
-    const current =
-      snapshot.profiles.find((p: any) => p.id === selected) ||
-      snapshot.profiles[0];
-    selected = current.id;
-    const d = { ...snapshot, ...current };
-    el("allSkills").style.display = d.profiles.length > 1 ? "" : "none";
-    (el("allSkills") as HTMLButtonElement).disabled = !d.profiles.some(
-      (p: any) => p.canExport,
+    const d = {
+      ...snapshot,
+      project: snapshot.profiles.some((p: any) => p.project),
+      watch: snapshot.profiles.some((p: any) => p.watch),
+    };
+    const count = d.profiles.filter((p: any) => p.canExport).length;
+    el("exportCount").textContent = count + " 个可导出";
+    (el("skill") as HTMLButtonElement).disabled = !count;
+    el("total").textContent = String(d.profiles.length);
+    const start = el("startAll") as HTMLButtonElement;
+    start.hidden = d.profiles.length < 2;
+    start.disabled = !d.profiles.some(
+      (p: any) => !p.watch && !p.starting && !p.missing.length,
     );
-    el("startAll").style.display = d.profiles.length > 1 ? "" : "none";
+    for (const [name] of options) {
+      if (pending.has(name)) continue;
+      const box = el(name) as HTMLInputElement;
+      box.disabled = false;
+      box.checked = d.switches[name];
+    }
+    el("missing").textContent = [
+      !d.switches.review_in && "入站审查已关闭",
+      !d.switches.review_out && "出站审查已关闭",
+      d.switches.debug && "Debug 已开启，终端快照将上传至 GitHub",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const targets = d.profiles
-      .map(
-        (p: any) =>
-          '<button class="' +
-          (selected === p.id ? "chosen" : "") +
-          '" data-profile="' +
-          esc(p.id) +
-          '"><b>' +
-          esc(p.tag || "未命名") +
-          "</b> " +
-          esc(p.kind) +
-          " · " +
-          esc(p.message) +
-          (p.onlineIssue ? " #" + p.onlineIssue : "") +
-          (p.active ? " · 执行 #" + p.active : "") +
-          "</button>",
-      )
+      .map((p: any) => {
+        const id = esc(p.id),
+          details =
+            [p.repo, p.project].filter(Boolean).join(" · ") || "尚未配置项目";
+        const state = p.watch ? (p.canExport ? "green" : "amber") : "";
+        const missing = p.missing.length && !p.watch;
+        return `<section class="panel source">
+        <div class="slim"><div class="row target-title"><h2>${esc(p.tag || "未命名")}</h2>
+        <b class="platform">${p.location ? "Linux" : "PC"}</b>
+        <span class="location">${esc(p.location || "Windows 本机")}</span></div>
+        <small class="cut" title="${esc(details)}">${esc(details)}</small>
+        ${missing ? `<small class="warn">监听还缺少 ${esc(p.missing.join("、"))}</small>` : ""}</div>
+        <div class="target-state"><span class="pill ${state}">${esc(p.message)}</span>
+        <small>${p.onlineIssue ? "在线单 #" + p.onlineIssue : ""}${p.active ? " · 执行 #" + p.active : ""}</small></div>
+        <div class="row actions"><button class="bare" data-profile="${id}" data-op="configure" aria-label="设置 ${esc(p.tag)}" title="设置">${icon("gear")}</button>
+        <button data-profile="${id}" data-op="listen" ${missing || p.starting ? "disabled" : ""}>${p.watch ? "暂停接单" : "开始监听"}</button>
+        <button class="primary" data-profile="${id}" data-op="${p.project ? "new" : "configure"}">${p.project ? "新建会话" : "配置项目"}</button></div></section>`;
+      })
       .join("");
     if (
-      el("targets").innerHTML !== targets &&
+      el("targets").dataset.rendered !== targets &&
       !el("targets").matches(":active")
-    )
+    ) {
       el("targets").innerHTML = targets;
-
-    (el("skill") as HTMLButtonElement).disabled = !d.canExport;
-    el("skill").title = d.canExport
-      ? "导出当前配置对应的协作指南"
-      : "监听成功后可导出";
-    el("listener").title = d.canExport ? "在线 Issue #" + d.onlineIssue : "";
-    el("repo").textContent = d.repo
-      ? d.repo + "   " + d.tag
-      : "尚未配置 GitHub 仓库";
-    el("path").textContent = d.project || "选择项目目录，配置 Issue 监听";
-    el("listener").className =
-      "pill push " +
-      (d.watch ? (d.message.includes("已连接") ? "green" : "amber") : "");
-    el("listener").textContent = d.message;
-    el("missing").textContent = d.missing.length
-      ? "已保存的监听配置缺少 " + d.missing.join("、")
-      : "";
-    const off = [!d.reviewIn && "入站", !d.reviewOut && "出站"].filter(Boolean);
-    if (off.length)
-      el("missing").textContent +=
-        (d.missing.length ? " · " : "") + off.join("、") + " AI 审查已关闭";
-    if (d.debug)
-      el("missing").textContent +=
-        (el("missing").textContent ? " · " : "") +
-        "Debug 已开启，进度和最终报告会上传当前终端画面";
-    el("listen").textContent = d.watch
-      ? "暂停接单"
-      : !d.missing.length
-        ? "开始监听"
-        : "前往设置";
+      el("targets").dataset.rendered = targets;
+    }
     const sorted = d.agents.sort(
       (a: any, b: any) =>
         Number(b.phase === "running") - Number(a.phase === "running") ||
@@ -243,15 +284,24 @@ function home() {
       el("rows").innerHTML = html;
     el("events").innerHTML = events(d.logs) || "<small>暂无活动</small>";
   }
+  let revision = 0;
   async function update() {
+    const current = ++revision;
     const state = await req("list");
+    if (current !== revision) return;
     last = state;
     render(last);
   }
   update();
   setInterval(update, 950);
 }
+let selectProfile: (id: string) => void;
+let settingsRevision = 0;
 async function preferences(profileId?: string, adding = false) {
+  const revision = ++settingsRevision;
+  const data = await req("read", profileId);
+  if (revision !== settingsRevision) return;
+  window.scrollTo(0, 0);
   const guidance: Record<string, [string, string, string?]> = {
     tag: [
       "唯一标题标记",
@@ -329,7 +379,10 @@ async function preferences(profileId?: string, adding = false) {
     </div>`;
   }
   content.innerHTML = `<form id="prefs"><div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
- <section class="panel fields"><div class="wide row"><select id="profiles" aria-label="选择 Agent"></select><button type="button" id="add">＋ 新增 Agent</button><button type="button" id="remove">删除配置</button></div>
+ <section class="panel fields"><div class="wide row"><h2>已保存的 Agent</h2><button type="button" id="add" class="push">＋ 新增 Agent</button></div>
+ <div class="wide" id="profiles"></div>
+ <div class="wide row"><h2 id="editing"></h2><button type="button" id="remove" class="push danger">删除配置</button></div>
+ ${adding ? '<small class="wide">这是新增草稿。已沿用来源 Agent 的 GitHub 和审查设置，请核对授权范围。保存后会增加一条配置，原 Agent 保留。</small>' : ""}
  <label>运行环境<select id="kind"><option value="local">Windows 本机</option><option value="remote">Linux 容器 · SSH</option></select></label>
  ${field("tag", '<input id="tag" placeholder="[local-agent]">')}
  <div id="connection" class="wide fields">
@@ -343,7 +396,7 @@ async function preferences(profileId?: string, adding = false) {
  </div>
  ${field("project", '<span class="row"><input id="project" placeholder="选择 CodeAgent 工作目录"><button type="button" data-pick="project">浏览…</button></span>', true)}
  <div class="wide row" id="localVersion"><small id="version" role="status">正在检测 CodeAgent…</small><button type="button" id="retry" style="display:none">重新检测</button></div>
- ${field("review_timeout", '<input type="number" min="5" max="600" id="review_timeout" required>')}<label class="check"><input type="checkbox" id="browser">自动打开执行窗口</label></section>
+ ${field("review_timeout", '<input type="number" min="5" max="600" id="review_timeout" required>')}</section>
  <section class="panel fields"><h2 class="wide">GitHub Issue 监听</h2>
  ${field("repo", '<input id="repo" placeholder="owner/repository">')}
  ${field("authors", '<input id="authors" placeholder="多个用户名用逗号分隔">', true)}
@@ -351,20 +404,15 @@ async function preferences(profileId?: string, adding = false) {
  ${field("poll", '<input type="number" min="5" max="300" id="poll" required>')}<label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
  ${field("token", '<input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限">', true)}
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
- <section class="panel fields"><h2 class="wide">每分钟进度</h2>
- <label class="check wide"><input type="checkbox" id="show_thought">自动展开 Ctrl+O 并附上最新可见的 Thought 片段</label>
- <small class="wide">仅用于新建的 Issue 执行会话。最多发送 320 字符到 GitHub，可能包含项目内部信息。关闭后仍汇报工具和终端状态。</small>
- <label class="check wide"><input type="checkbox" id="debug">Debug 模式 · 进度和最终报告附带当前屏幕</label>
- <small class="wide">每次只采集一帧可见终端文本，不含历史。快照可能显示目录、对话和工具输出，所有能访问 Issue 的人均可查看。即使关闭 Thought 摘录，当前屏幕上的可见文字仍会出现。脱敏可能遗漏敏感信息。</small></section>
  <section class="panel fields"><h2 class="wide">独立审查</h2>
  <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
- <label class="check"><input type="checkbox" id="review_in">入站审查 · 执行任务前</label>
+ <b>入站审查规则</b>
  <button class="push" type="button" id="reset_in">恢复入站默认</button>
  ${field("prompt_in", '<textarea id="prompt_in" rows="4" maxlength="2000"></textarea>', true)}
- <label class="check"><input type="checkbox" id="review_out">出站审查 · 发布评论前</label>
+ <b>出站审查规则</b>
  <button class="push" type="button" id="reset_out">恢复出站默认</button>
  ${field("prompt_out", '<textarea id="prompt_out" rows="5" maxlength="2000"></textarea>', true)}
- <small class="wide" id="reviewHint"></small></section></div>
+ <small class="wide">每条提示词最多 2000 字符。审查、Debug 和进度开关由主界面统一管理。</small></section></div>
  <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
   let activeTip: HTMLElement | undefined;
   const closeTip = () => {
@@ -401,7 +449,7 @@ async function preferences(profileId?: string, adding = false) {
     };
   }
   const fields =
-    "repo tag project authors scope poll review_timeout auto browser show_thought debug review_in review_out prompt_in prompt_out".split(
+    "repo tag project authors scope poll review_timeout auto prompt_in prompt_out".split(
       " ",
     );
   const input = (k: string) => el(k) as HTMLInputElement;
@@ -416,25 +464,27 @@ async function preferences(profileId?: string, adding = false) {
     el("retry").style.display = "none";
     el("version").textContent = "正在检测 CodeAgent…";
     const result = await req("version", retry);
+    if (revision !== settingsRevision) return;
     el("version").textContent =
       result.error || "CodeAgent " + result.version + " · 执行和审查共用此版本";
     el("retry").style.display = result.error ? "" : "none";
   }
   el("retry").onclick = () => void showVersion(true);
-  const data = await req("read", profileId);
   const copyFrom = adding ? data.id : undefined;
-  const pick = input("profiles");
-  pick.innerHTML =
-    data.profiles
-      .map(
-        (p: any) =>
-          '<option value="' +
-          esc(p.id) +
-          '">' +
-          esc((p.tag || "未命名") + " · " + p.kind) +
-          "</option>",
-      )
-      .join("") + (adding ? '<option value="">新增 Agent</option>' : "");
+  el("profiles").innerHTML = data.profiles
+    .map(
+      (p: any) =>
+        `<button type="button" data-profile="${esc(p.id)}" aria-pressed="${!adding && p.id === data.id}"><b>${esc(p.tag || "未命名")}</b><span>${esc(p.location ? "Linux · " + p.location : "PC · Windows 本机")}</span></button>`,
+    )
+    .join("");
+  el("editing").textContent = adding
+    ? "新增 Agent · 未保存"
+    : "编辑 " + (data.tag || "未命名 Agent");
+  if (adding) {
+    el("add").hidden = true;
+    el("cancel").textContent = "取消新增";
+    el("prefs").querySelector(".primary")!.textContent = "保存新 Agent";
+  }
   if (adding)
     Object.assign(data, {
       id: "",
@@ -443,9 +493,8 @@ async function preferences(profileId?: string, adding = false) {
       project: "",
       tag: "",
       auto: false,
-      debug: false,
     });
-  pick.value = data.id;
+
   fill(data);
   const useRemote = () => input("kind").value === "remote";
   input("kind").value = data.remote || adding ? "remote" : "local";
@@ -455,12 +504,16 @@ async function preferences(profileId?: string, adding = false) {
   let fingerprint = data.remote?.fingerprint || "";
   let changed = false;
   const canSwitch = () => !changed || confirm("放弃本页尚未保存的修改？");
-  pick.onchange = () => {
-    if (canSwitch()) void preferences(pick.value || copyFrom, !pick.value);
-    else pick.value = data.id;
+  selectProfile = (id: string) => {
+    if (id !== data.id && canSwitch()) void preferences(id);
+  };
+  el("profiles").onclick = (event) => {
+    const id = (event.target as Element).closest<HTMLButtonElement>("button")
+      ?.dataset.profile;
+    if (id) selectProfile(id);
   };
   el("add").onclick = () => {
-    if (canSwitch()) void preferences(data.id || copyFrom, true);
+    if (canSwitch()) void preferences(data.id, true);
   };
   el("remove").style.display =
     adding || data.profiles.length === 1 ? "none" : "";
@@ -522,7 +575,7 @@ async function preferences(profileId?: string, adding = false) {
         "",
       );
     } finally {
-      input("test").disabled = false;
+      if (revision === settingsRevision) input("test").disabled = false;
     }
   };
   el("prefs").addEventListener("input", (e) => {
@@ -538,6 +591,7 @@ async function preferences(profileId?: string, adding = false) {
   for (const side of ["in", "out"]) {
     const key = "prompt_" + side;
     el("reset_" + side).onclick = () => {
+      changed = true;
       input(key).value = data.rules[key];
       input(key).focus();
     };
@@ -548,15 +602,6 @@ async function preferences(profileId?: string, adding = false) {
       : "已加密保存，留空保留原值";
   else el("clearbox").style.display = "none";
   function refresh() {
-    el("reviewHint").textContent = [
-      !input("review_in").checked &&
-        "入站关闭后，匹配允许作者及格式的任务直接执行。",
-      !input("review_out").checked &&
-        "出站关闭后，进度和答复只做本地规则脱敏，可能遗漏敏感信息。",
-      "每条提示词最多 2000 字符。",
-    ]
-      .filter(Boolean)
-      .join(" ");
     const typed = !!input("token").value.trim();
     const clear = input("clear").checked;
     const hasToken = typed || (data.hasToken && !clear);
@@ -590,7 +635,8 @@ async function preferences(profileId?: string, adding = false) {
   }
   refresh();
   el("prefs").oninput = refresh;
-  el("cancel").onclick = () => window.close();
+  el("cancel").onclick = () =>
+    adding ? selectProfile(copyFrom!) : window.close();
   el("import").onclick = async () => {
     const c = await req("import");
     if (c) {
@@ -623,21 +669,6 @@ async function preferences(profileId?: string, adding = false) {
               ? f.value.split(/[,，\s]+/).filter(Boolean)
               : f.value;
     }
-    if (
-      c.debug &&
-      (!data.debug ||
-        data.repo !== c.repo ||
-        data.review_out !== c.review_out) &&
-      !confirm(
-        "确认向 " +
-          c.repo +
-          " 的任务评论上传当前可见的 CodeAgent 屏幕？" +
-          (c.review_out
-            ? "快照会经过出站审查。"
-            : "出站审查已关闭，仅使用本地规则脱敏。"),
-      )
-    )
-      return;
     await req("save", {
       ...c,
       id: data.id,
@@ -826,6 +857,10 @@ async function terminalWindow() {
     }
   };
 }
-if (route === "settings") preferences();
-else if (route === "home") home();
+if (route === "settings") {
+  desk.frames((m) => {
+    if (m.configure) selectProfile?.(m.configure);
+  });
+  void preferences();
+} else if (route === "home") home();
 else terminalWindow();

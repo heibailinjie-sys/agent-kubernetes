@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  commonSwitches,
   defaults,
   missingForWatch,
   decision,
@@ -1405,4 +1406,29 @@ test("合并导出只允许已上线 Agent，分开账号、标记和授权范�
     b.queue.db.close();
     rmSync(dir, { recursive: true });
   }
+});
+
+test("共享开关合并旧配置时避免扩大上传范围或关闭已有审查", () => {
+  const a = { ...defaults, debug: true, review_in: false };
+  const b = {
+    ...defaults,
+    review_out: false,
+    show_thought: false,
+    browser: false,
+  };
+  assert.deepEqual(commonSwitches([a, b]), {
+    debug: false,
+    show_thought: false,
+    browser: false,
+    review_in: true,
+    review_out: true,
+  });
+  assert.deepEqual(commonSwitches([a]), {
+    debug: true,
+    show_thought: true,
+    browser: true,
+    review_in: false,
+    review_out: true,
+  });
+  assert.deepEqual(commonSwitches([a, b]), commonSwitches([b, a]));
 });
