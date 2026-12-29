@@ -1,3 +1,4 @@
+import { listHistory, loadRecord, historyPath, uuidPattern } from "./history";
 import {
   endpoint,
   Endpoint,
@@ -6,10 +7,11 @@ import {
   probe,
   HostKey,
 } from "./remote";
-import { uid } from "./core";
+import { uid, hash } from "./core";
 import { installation } from "./codeagent";
 import {
   app,
+  shell,
   net,
   BrowserWindow,
   dialog,
@@ -18,7 +20,7 @@ import {
   Menu,
 } from "electron";
 import { join } from "node:path";
-import { readFileSync, writeFileSync, lstatSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -53,6 +55,22 @@ const copySources = new WeakMap<BrowserWindow, Profile>();
 let exiting = false,
   quitReady = false;
 const home = join(homedir(), ".codeagent-bridge");
+const archiveDir = join(home, "history");
+let historyRevision = 0;
+function binding(p: Profile) {
+  const c = p.config,
+    r = p.remote;
+  return hash(
+    JSON.stringify([
+      p.id,
+      c.tag,
+      c.repo,
+      c.scope,
+      c.project,
+      r && [r.host, r.port, r.username, r.container, r.fingerprint],
+    ]),
+  );
+}
 function log(s: string) {
   logs.unshift(
     new Date().toLocaleTimeString("zh-CN", { hour12: false }) + "  " + s,
@@ -206,7 +224,13 @@ function open(key: string) {
     });
 }
 function attach(meta: Meta) {
+  let warned = false;
   const a = new Agent(meta, (m) => {
+    if (!warned && (m.archiveError || m.status?.archiveError)) {
+      warned = true;
+      log(meta.title + " 历史写入失败，请检查本地磁盘与权限");
+    }
+    if (m.exit) historyRevision++;
     const w = windows.get(meta.id);
     if (w && !w.isDestroyed()) w.webContents.send("frame", m);
     if (m.exit && !exiting) {
@@ -236,14 +260,50 @@ function system(p: Profile): System {
       const a = agents.get(id);
       return (a?.meta.profile || "default") === p.id ? a : undefined;
     },
-    start: async (role: Role, issue, title, cwd) => {
+    history: true,
+    start: async (role: Role, issue, title, cwd, parent) => {
       const entry = remote ? "codeagent" : (await checkCodeAgent()).entry;
+      let resume: string | undefined;
+      if (parent) {
+        const h = loadRecord(archiveDir, parent);
+        if (
+          h.role === "review" ||
+          role === "review" ||
+          !h.confirmed ||
+          !h.ended ||
+          !h.session ||
+          !uuidPattern.test(h.session) ||
+          h.profile !== p.id ||
+          h.binding !== binding(p) ||
+          h.cwd !== cwd ||
+          (role === "worker" && (h.role !== "worker" || issue !== h.issue)) ||
+          !profiles.includes(p)
+        )
+          throw Error(
+            "无法续做，请核对原 Agent、工作目录、授权范围、会话 ID 和退出状态",
+          );
+        resume = h.session;
+        if (
+          [...agents.values()].some(
+            (a) =>
+              !a.closed &&
+              a.meta.profile === p.id &&
+              (a.meta.resume === resume || a.state.session === resume),
+          )
+        )
+          throw Error("该会话正在使用");
+      }
       const label =
         (c.tag ? c.tag + " " : "") +
         (issue ? "#" + issue + " · " + title : title);
       const a = attach({
         ...metadata(role, issue, label, cwd),
         profile: p.id,
+        archiveDir,
+        repo: c.repo,
+        binding: binding(p),
+        resume,
+        parent,
         showThought: c.show_thought,
       });
       logFor("启动 " + label);
@@ -300,6 +360,7 @@ function persist(next: Profile[]) {
     }),
   );
   profiles = next;
+  historyRevision++;
 }
 function summary(p: Profile) {
   const c = p.config,
@@ -383,12 +444,45 @@ function setup() {
     if (key === "home") {
       if (op === "list")
         return {
+          historyRevision,
           profiles: profiles.map(summary),
           agents: [...agents.values()]
             .filter((a) => !a.closed && a.state.pid)
             .map((a) => a.publicInfo()),
           logs,
         };
+      if (op === "history") {
+        if (!existsSync(archiveDir)) return [];
+        return listHistory(archiveDir)
+          .filter((h) => !agents.has(h.id) || agents.get(h.id)?.closed)
+          .map((h) => ({
+            ...h,
+            canResume:
+              !!h.confirmed &&
+              !!h.session &&
+              h.role !== "review" &&
+              profiles.some(
+                (p) => p.id === h.profile && binding(p) === h.binding,
+              ),
+          }));
+      }
+      if (op === "readHistory" || op === "resume") {
+        const h = loadRecord(archiveDir, arg);
+        if (op === "readHistory") {
+          const err = await shell.openPath(historyPath(archiveDir, h.id));
+          if (err) throw Error("无法打开 TXT，请检查默认文本编辑器");
+          return;
+        }
+        const p = getProfile(h.profile!);
+        await system(p).start(
+          "manual",
+          h.issue,
+          "人工续做 · " + new Date(h.created).toLocaleString(),
+          h.cwd,
+          h.id,
+        );
+        return;
+      }
       if (op === "open") {
         if (!agents.has(arg))
           throw Error("会话已结束或启动失败，请查看活动记录。");

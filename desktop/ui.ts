@@ -88,7 +88,48 @@ function home() {
   <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
  <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>已启动</span><span></span></div><div id="rows"></div></section>
+ <details class="panel archive" id="archive"><summary>历史会话 <span class="count" id="archiveCount"></span></summary>
+ <div class="row"><input id="historySearch" placeholder="搜索标题、Issue、目录或会话 ID" aria-label="搜索历史会话"><small>查看 TXT 不会启动 CodeAgent。人工续做不向 GitHub 回帖。</small><button id="reloadHistory">刷新</button></div><div id="historyRows"></div></details>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
+  let records: any[] = [],
+    seenRevision = -1;
+  function drawHistory() {
+    const query = (el("historySearch") as HTMLInputElement).value
+      .toLowerCase()
+      .trim();
+    el("archiveCount").textContent = String(records.length);
+    el("historyRows").innerHTML =
+      records
+        .filter((h) =>
+          [h.title, h.cwd, h.repo, h.session]
+            .join(" ")
+            .toLowerCase()
+            .includes(query),
+        )
+        .map(
+          (h) =>
+            `<div class="row past"><div class="slim"><b class="cut" title="${esc(h.cwd)}">${esc(h.title)}</b><small>${esc(new Date(h.created).toLocaleString())} · ${roleName(h.role)} · ${h.confirmed ? "已退出" : "退出未确认"} · ${esc(h.session || "未识别会话 ID")}</small></div><span class="push"></span><button data-history="${esc(h.id)}" data-action="readHistory">查看 TXT</button><button data-history="${esc(h.id)}" data-action="resume" ${h.canResume ? "" : 'disabled title="需要已确认退出、识别到 ID 且原配置匹配的执行或手动会话"'}>人工续做</button></div>`,
+        )
+        .join("") || "<p>暂无匹配的历史会话</p>";
+  }
+  async function reload() {
+    records = await req("history");
+    drawHistory();
+  }
+  el("reloadHistory").onclick = reload;
+  el("historySearch").oninput = drawHistory;
+  el("historyRows").onclick = async (e) => {
+    const b = (e.target as HTMLElement).closest<HTMLButtonElement>(
+      "button[data-history]",
+    );
+    if (!b || b.disabled) return;
+    b.disabled = true;
+    try {
+      await req(b.dataset.action!, b.dataset.history);
+    } finally {
+      b.disabled = false;
+    }
+  };
   let filter = "all",
     last: any;
   const addAgent = () => req("add");
@@ -305,6 +346,13 @@ function home() {
     if (current !== revision) return;
     last = state;
     render(last);
+    if (
+      state.historyRevision !== undefined &&
+      seenRevision !== state.historyRevision
+    ) {
+      seenRevision = state.historyRevision;
+      await reload();
+    }
   }
   update();
   setInterval(update, 950);

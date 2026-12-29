@@ -1,3 +1,4 @@
+import { uuidPattern } from "./history";
 import type { Role } from "./core";
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
@@ -30,18 +31,28 @@ async function locate(names: string[], path: string) {
       "，请检查安装和 PATH，修改环境变量后重启应用",
   );
 }
-export function sessionArgs(role: Role) {
+export function sessionArgs(role: Role, resume?: string) {
+  if (resume !== undefined && (role === "review" || !uuidPattern.test(resume)))
+    throw Error("续做会话编号无效");
   return role === "worker" || role === "manual"
-    ? ["--dangerously-skip-permissions"]
+    ? [
+        "--dangerously-skip-permissions",
+        ...(resume ? ["--sessions", resume] : []),
+      ]
     : [];
 }
 export async function command(
   file: string,
   purpose: Role | "version",
   windows = process.platform === "win32",
+  resume?: string,
 ) {
   const args =
-    purpose === "version" ? ["--version"] : windows ? sessionArgs(purpose) : [];
+    purpose === "version"
+      ? ["--version"]
+      : windows || resume
+        ? sessionArgs(purpose, resume)
+        : [];
   if (!windows || extname(file).toLowerCase() === ".exe") return { file, args };
   switch (extname(file).toLowerCase()) {
     case ".ps1":

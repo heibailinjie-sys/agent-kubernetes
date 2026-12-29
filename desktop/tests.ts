@@ -2221,3 +2221,210 @@ test("新增 Agent 复制 GitHub 和审查配置，排除目标身份、凭据�
   assert.equal(next.debug, false);
   assert.equal(next.auto, false);
 });
+
+import {
+  historyPath,
+  sessionFromScreen,
+  Transcript,
+  listHistory,
+} from "./history";
+import { readFileSync as readTranscript } from "node:fs";
+import { resumePrompt } from "./bridge";
+import { sessionArgs } from "./codeagent";
+const exampleID = "4cd49acf-793c-4b61-8897-21170743e4df";
+test("历史会话 · 侧栏跨行、参数校验、长记录、脱敏和重启读取", async () => {
+  assert.equal(
+    sessionFromScreen([
+      "  │     SESSION 4cd49acf-793c-4b61-8",
+      "abc │      897-21170743e4df",
+      " │    VERSION 1.2616.02",
+    ]),
+    exampleID,
+  );
+  assert.equal(sessionFromScreen(["SESSION 123"]), undefined);
+  assert.equal(
+    sessionFromScreen([" Resumed session: " + exampleID]),
+    exampleID,
+  );
+  assert.deepEqual(
+    (await command("C:\\test.exe", "worker", true, exampleID)).args,
+    ["--dangerously-skip-permissions", "--sessions", exampleID],
+  );
+  assert.throws(() => sessionArgs("review", exampleID));
+  assert.throws(() => sessionArgs("manual", exampleID + ";ls"));
+  const dir = mkdtempSync(join(tmpdir(), "ak-history-"));
+  try {
+    const meta = metadata("manual", 0, "sample", dir);
+    const a = new Transcript(dir, meta);
+    a.data("\x1b[31m首次输出\x1b[0m\r\npass");
+    a.data("word=hidden\n");
+    for (let i = 0; i < 2100; i++) a.data("x".repeat(1000) + "\n");
+    a.observe(exampleID);
+    a.data("末尾");
+    a.finish(true);
+    const saved = listHistory(dir);
+    assert.equal(saved[0].confirmed, true);
+    assert.equal(saved[0].session, exampleID);
+    assert(!JSON.stringify(saved).includes(meta.secret));
+    const log = readTranscript(historyPath(dir, meta.id), "utf8");
+    assert(
+      log.includes("首次输出") && log.includes("末尾") && log.length > 2000000,
+    );
+    assert.doesNotMatch(log, /hidden|\x1b/);
+    assert.throws(() => historyPath(dir, "../test"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test("已完成原单 · 仅作者未编辑的新指令恢复，使用新目录并去重", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-resume-"));
+  const prior = uid(),
+    source = uid(),
+    worker = new Agent(metadata("worker", 3, "test", dir), () => {});
+  const i = { ...issue, comments: 1, updated_at: "2026-12-29T13:00:00Z" };
+  const comment = {
+    id: 99,
+    user: i.user,
+    created_at: "t",
+    updated_at: "t",
+    body: "## CodeAgent resume v1\n\n" + prior + "\nR2 only",
+  };
+  assert.equal(
+    resumePrompt({ ...comment, user: { login: "other" } }, "test", prior),
+    undefined,
+  );
+  assert.equal(
+    resumePrompt({ ...comment, updated_at: "x" }, "test", prior),
+    undefined,
+  );
+  assert.equal(resumePrompt(comment, "test", uid()), undefined);
+  const posted: string[] = [];
+  let parent = "",
+    submitted = "",
+    closed = false;
+  const b = new Bridge(
+    { ...cfg, project: dir, review_in: false, review_out: false, debug: false },
+    "",
+    dir,
+    {
+      ...sys,
+      history: true,
+      start: async (_r, _n, _t, _c, id) => {
+        parent = id!;
+        return worker;
+      },
+    },
+    async (url, opt) => {
+      if (opt?.method === "PATCH") {
+        closed = true;
+        return Response.json({ state: "closed" });
+      }
+      if (opt?.method === "POST") {
+        const body = JSON.parse(String(opt.body));
+        posted.push(body.body);
+        return Response.json(body);
+      }
+      const path = String(url);
+      return Response.json(
+        path.endsWith("/comments/99")
+          ? comment
+          : path.includes("comments?")
+            ? [comment]
+            : path.includes("?state=")
+              ? [i]
+              : i,
+      );
+    },
+  );
+  worker.submit = async (text) => {
+    submitted = text;
+    const cp = b.queue.load(3);
+    writeFileSync(join(cp.folder!, "final.md"), "R2 OK");
+    worker.state.phase = "done";
+  };
+  try {
+    b.queue.add([], cfg);
+    b.queue.add([i], cfg);
+    b.queue.complete(3, {
+      id: source,
+      sig: hash(
+        JSON.stringify([i.id, i.title, i.body, i.user.login, dir, cfg.scope]),
+      ),
+      run: prior,
+    });
+    assert.equal(b.queue.next(), undefined);
+    await (b as any).pollResumes();
+    const next = b.queue.next()!;
+    assert.equal(next.n, 3);
+    assert.equal(b.queue.enqueueResume(i, comment), false);
+    await b.execute(next.n, next.stamp);
+    assert.equal(parent, source);
+    assert.match(submitted, /R2 only/);
+    assert.doesNotMatch(submitted, /read README/);
+    assert.equal(closed, true);
+    assert.match(posted[0], /R2 OK/);
+    assert(!posted[0].includes(prior));
+    assert.equal(b.queue.enqueueResume(i, comment), false);
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "终端宿主 · 续做必须核对 CLI 会话，并在退出后保留 TXT",
+  { skip: process.platform === "win32", timeout: 16000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-hist-pty-"));
+    try {
+      const entry = join(dir, "fixture");
+      writeFileSync(
+        entry,
+        [
+          "#!/usr/bin/env node",
+          "process.stdin.setRawMode(true);",
+          "if(process.argv.slice(2).join(' ')!=='--dangerously-skip-permissions --sessions " +
+            exampleID +
+            "')process.exit(2);",
+          "console.log('Resumed session: " + exampleID + "');",
+          "console.log('❖ Worked for 10s');",
+          "console.log('│ > Anything I can assist you with?');",
+          "console.log('│ (Cycle shift+tab) | test | Agent: Standard');",
+          "process.stdin.on('data',x=>{if(x.includes(13))console.log('accepted-new-turn')});",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const worker = new Agent(
+        {
+          ...metadata("worker", 3, "fixture", dir),
+          archiveDir: dir,
+          resume: exampleID,
+        },
+        () => {},
+      );
+      try {
+        await worker.connect(entry);
+        await worker.submit("R2", AbortSignal.timeout(6500));
+        for (
+          let i = 0;
+          i < 20 && !worker.history.includes("accepted-new-turn");
+          i++
+        )
+          await sleep(100);
+        assert.match(worker.history, /accepted-new-turn/);
+      } finally {
+        worker.stop();
+      }
+      for (let i = 0; i < 30 && !worker.closed; i++) await sleep(100);
+      const [record] = listHistory(dir);
+      assert.equal(record.session, exampleID);
+      assert.equal(record.confirmed, true);
+      assert.match(
+        readTranscript(historyPath(dir, record.id), "utf8"),
+        /accepted-new-turn/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

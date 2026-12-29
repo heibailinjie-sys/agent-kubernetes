@@ -360,7 +360,9 @@ export async function remoteTerminal(
   cwd: string,
   id: string,
   role: Role,
+  resume?: string,
 ) {
+  const args = sessionArgs(role, resume);
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("无效会话标识");
   const review = role === "review";
   if (review && !privateReviewPath(cwd))
@@ -376,7 +378,7 @@ export async function remoteTerminal(
     " || exit 2; s=$(cat /proc/$$/stat) || exit 2; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); printf '\\n" +
     marker +
     '%s:%s\\n\' "$$" "$tick"; exec ' +
-    ["codeagent", ...sessionArgs(role)].join(" ");
+    ["codeagent", ...args].join(" ");
   let pid = 0,
     start = "",
     closed = false,

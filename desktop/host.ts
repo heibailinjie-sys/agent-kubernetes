@@ -1,3 +1,4 @@
+import { Transcript, sessionFromScreen } from "./history";
 import { remoteTerminal, Remote } from "./remote";
 import {
   sleep,
@@ -24,10 +25,18 @@ async function start() {
     rows: 42,
     scrollback: 0,
   });
-  const cmd = meta.remote ? undefined : await command(meta.entry, meta.role);
+  const cmd = meta.remote
+    ? undefined
+    : await command(meta.entry, meta.role, undefined, meta.resume);
   const env = { ...agentEnv(), TERM: "xterm-256color" };
   const p = meta.remote
-    ? await remoteTerminal(meta.remote, meta.cwd, meta.id, meta.role)
+    ? await remoteTerminal(
+        meta.remote,
+        meta.cwd,
+        meta.id,
+        meta.role,
+        meta.resume,
+      )
     : spawn(cmd!.file, cmd!.args, {
         cwd: meta.cwd,
         env,
@@ -36,6 +45,21 @@ async function start() {
         rows: 42,
         useConpty: true,
       });
+  let journal: Transcript | undefined,
+    archiveError = false,
+    session: string | undefined;
+  function record(fn: () => void) {
+    if (archiveError) return;
+    try {
+      fn();
+    } catch {
+      archiveError = true;
+    }
+  }
+  if (meta.archiveDir)
+    record(() => {
+      journal = new Transcript(meta.archiveDir!, meta);
+    });
   let conn: Socket | undefined,
     history = "",
     manual = meta.role === "manual",
@@ -148,6 +172,7 @@ async function start() {
     if (conn?.writable) conn.write(JSON.stringify(packet) + "\n");
   }
   function change(s: string) {
+    record(() => journal?.event(s));
     changes.unshift(
       new Date().toLocaleTimeString("zh-CN", { hour12: false }) + "  " + s,
     );
@@ -162,11 +187,39 @@ async function start() {
           ?.translateToString(true) ?? "",
     );
   }
+  function currentSession(lines: string[]) {
+    // The sidebar is right-aligned and separated from tool output. For a
+    // resumed worker the CLI banner can confirm only the requested UUID.
+    const sidebar = lines.map(
+      (_, i) =>
+        term.buffer.active
+          .getLine(term.buffer.active.baseY + i)
+          ?.translateToString(true, Math.max(0, term.cols - 38)) ?? "",
+    );
+    const id = sessionFromScreen(sidebar, false);
+    if (id) return id;
+    const banner = sessionFromScreen(lines);
+    if (meta.role === "manual" || banner === meta.resume) return banner;
+  }
   function refresh() {
     if (!dirty) return;
     dirty = false;
-    const lines = screen(),
-      next = identify(lines);
+    const lines = screen();
+    const detected = currentSession(lines);
+    if (detected && (!session || meta.role === "manual")) session = detected;
+    record(() => journal?.observe(session));
+    const next = identify(lines);
+    // Resumed screens can still contain the previous turn's completion badge.
+    if (
+      meta.role === "worker" &&
+      meta.resume &&
+      !dispatched &&
+      next.phase === "done"
+    ) {
+      next.phase = "idle";
+      next.label = "等待续做";
+    }
+
     if (next.phase !== info.phase) {
       since = Date.now();
       change(next.label);
@@ -209,6 +262,8 @@ async function start() {
       status: {
         ...info,
         startupProtocol: 3,
+        archiveError,
+        session,
         manual,
         pid: p.pid,
         tools: [...tools],
@@ -218,6 +273,7 @@ async function start() {
         cols: term.cols,
         rows: term.rows,
         ready:
+          (!meta.resume || session === meta.resume) &&
           !manual &&
           !pending &&
           !busy &&
@@ -248,8 +304,18 @@ async function start() {
   function finish(confirmed: boolean) {
     if (finished) return;
     finished = true;
-    send({ exit: true, confirmed });
-    setTimeout(() => process.exit(), 150);
+    term.write("", () => {
+      record(() => {
+        journal?.observe(
+          meta.role === "manual"
+            ? currentSession(screen())
+            : (session ?? currentSession(screen())),
+        );
+        journal?.finish(confirmed);
+      });
+      send({ exit: true, confirmed, archiveError });
+      setTimeout(() => process.exit(), 150);
+    });
   }
   let verifying = false;
   async function verifyLocal() {
@@ -275,6 +341,7 @@ async function start() {
     else void verifyLocal();
   });
   p.onData((data) => {
+    record(() => journal?.data(data));
     history = (history + data).slice(-2000000);
     term.write(data, () => (dirty = true));
     send({ data });
@@ -384,6 +451,7 @@ async function start() {
       refresh();
       if (
         manual ||
+        (meta.resume && session !== meta.resume) ||
         (m.correction
           ? meta.role !== "worker" || info.phase !== "interrupted"
           : info.phase !== "idle") ||

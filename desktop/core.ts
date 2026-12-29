@@ -327,11 +327,17 @@ export type Meta = {
   secret: string;
   showThought?: boolean;
   profile?: string;
+  archiveDir?: string;
+  binding?: string;
+  repo?: string;
+  parent?: string;
+  resume?: string;
 };
 export type Status = ReturnType<typeof identify> & {
   manual: boolean;
   pid: number;
   tools: string[];
+  session?: string;
   actions?: { seq: number; detail: string; at?: number; thought?: boolean }[];
   latest?: { text: string; at: number; seq?: number };
   changes: string[];

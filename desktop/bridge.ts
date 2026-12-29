@@ -25,12 +25,14 @@ import {
   routed,
 } from "./core";
 export type System = {
+  history?: boolean;
   files?: ReturnType<typeof import("./remote").remoteFiles>;
   start: (
     role: Role,
     issue: number,
     title: string,
     cwd: string,
+    parent?: string,
   ) => Promise<Agent>;
   find: (id: string) => Agent | undefined;
   log: (s: string) => void;
@@ -38,6 +40,12 @@ export type System = {
   decrypt: (s: string) => string;
 };
 type Check = {
+  continuation?: {
+    source: string;
+    comment: number;
+    prompt: string;
+    previous: string;
+  };
   phase?: string;
   run?: string;
   sig?: string;
@@ -79,6 +87,29 @@ export function networkFailure(err: unknown) {
             : "检查网络和系统代理";
   return "GitHub " + hint + (code ? " · " + code : "");
 }
+export function resumePrompt(m: any, author: string, run: string) {
+  if (
+    !Number.isSafeInteger(m?.id) ||
+    m.id <= 0 ||
+    !m.created_at ||
+    m.created_at !== m.updated_at ||
+    m.user?.login?.toLowerCase() !== author.toLowerCase() ||
+    typeof m.body !== "string"
+  )
+    return;
+  const body = m.body.replace(/\r\n/g, "\n").trim();
+  const match = body.match(
+    /^## CodeAgent resume v1\n\n([a-f0-9]{32})\n+([\s\S]+)$/,
+  );
+  if (
+    match &&
+    match[1] === run &&
+    match[2].trim() &&
+    Buffer.byteLength(body) <= 10000 &&
+    !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(body)
+  )
+    return match[2].trim();
+}
 class Closed extends Error {}
 class ManualStop extends Error {}
 export class Queue {
@@ -90,6 +121,7 @@ export class Queue {
     mkdirSync(dir, { recursive: true });
     this.db = new DatabaseSync(join(dir, "queue.db"));
     this.db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON;
+ CREATE TABLE IF NOT EXISTS completed(n INTEGER PRIMARY KEY,source TEXT,sig TEXT,run TEXT);
  CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY,n INTEGER);
  CREATE TABLE IF NOT EXISTS jobs(n INTEGER PRIMARY KEY, stamp TEXT, status TEXT);
  CREATE TABLE IF NOT EXISTS pending_exit(n INTEGER PRIMARY KEY,body TEXT NOT NULL);
@@ -149,6 +181,53 @@ export class Queue {
         "SELECT n,stamp FROM jobs WHERE status='queued' ORDER BY n LIMIT 1",
       )
       .get() as { n: number; stamp: string } | undefined;
+  }
+  complete(n: number, cp: Check) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (cp.id && cp.sig && cp.run)
+        this.db
+          .prepare("INSERT OR REPLACE INTO completed VALUES(?,?,?,?)")
+          .run(n, cp.id, cp.sig, cp.run);
+      this.mark(n, "done");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  enqueueResume(issue: any, comment: any) {
+    const prior = this.db
+      .prepare(
+        "SELECT source,sig,run FROM completed JOIN jobs USING(n) WHERE n=? AND status='done'",
+      )
+      .get(issue.number) as
+      | { source: string; sig: string; run: string }
+      | undefined;
+    if (!prior) return false;
+    const prompt = resumePrompt(comment, issue.user.login, prior.run);
+    if (!prompt) return false;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.save(issue.number, {
+        sig: prior.sig,
+        run: uid(),
+        continuation: {
+          source: prior.source,
+          previous: prior.run,
+          comment: comment.id,
+          prompt,
+        },
+      });
+      this.db
+        .prepare("UPDATE jobs SET status='queued',stamp=? WHERE n=?")
+        .run(issue.updated_at, issue.number);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
   }
   mark(n: number, status: string) {
     this.db.prepare("UPDATE jobs SET status=? WHERE n=?").run(status, n);
@@ -286,6 +365,59 @@ export class Bridge {
     }
   }
   private healthAt = 0;
+  private resumeSince = "";
+  private checked = new Map<number, string>();
+  private async pollResumes() {
+    if (
+      !this.sys.history ||
+      !this.queue.db
+        .prepare(
+          "SELECT 1 FROM completed JOIN jobs USING(n) WHERE status='done' LIMIT 1",
+        )
+        .get()
+    )
+      return;
+    let latest = "";
+    for (let page = 1; ; page++) {
+      const rows = await this.api(
+        "?state=open&sort=updated&direction=desc&per_page=100&page=" +
+          page +
+          (this.resumeSince
+            ? "&since=" + encodeURIComponent(this.resumeSince)
+            : ""),
+      );
+      for (const i of rows) {
+        if (i.updated_at > latest) latest = i.updated_at;
+        if (
+          !i.comments ||
+          this.checked.get(i.number) === i.updated_at + "-" + i.comments ||
+          !this.queue.db
+            .prepare(
+              "SELECT 1 FROM completed JOIN jobs USING(n) WHERE n=? AND status='done'",
+            )
+            .get(i.number)
+        )
+          continue;
+        try {
+          parseIssue(i, this.cfg);
+        } catch {
+          continue;
+        }
+        const comments = await this.api(
+          "/" +
+            i.number +
+            "/comments?per_page=100&page=" +
+            Math.ceil(i.comments / 100),
+        );
+        if (this.queue.enqueueResume(i, comments.at(-1)))
+          this.sys.log("#" + i.number + " 原会话续做已排队");
+        this.checked.set(i.number, i.updated_at + "-" + i.comments);
+      }
+      if (rows.length < 100) break;
+    }
+    if (latest && Number.isFinite(Date.parse(latest)))
+      this.resumeSince = new Date(Date.parse(latest) - 2000).toISOString();
+  }
   async poll() {
     const n = this.queue.cursor(),
       rows: any[] = [];
@@ -309,6 +441,7 @@ export class Bridge {
         break;
     }
     this.queue.add(rows, this.cfg);
+    await this.pollResumes();
     if (this.stopping || this.exit) return;
     const first = !this.presence.number;
     if (this.sys.files && Date.now() >= this.healthAt) {
@@ -652,7 +785,7 @@ export class Bridge {
         throw new Closed();
       }
       signal.throwIfAborted();
-      const prompt = parseIssue(issue, c);
+      let prompt = parseIssue(issue, c);
       const sig = hash(
         JSON.stringify([
           issue.id,
@@ -665,6 +798,18 @@ export class Bridge {
         ]),
       );
       if (cp.sig && cp.sig !== sig) throw Error("Issue 或项目范围已修改");
+      if (cp.continuation) {
+        const r = cp.continuation;
+        if (!cp.phase) {
+          const m = await this.api("/comments/" + r.comment);
+          if (
+            m.id !== r.comment ||
+            resumePrompt(m, issue.user.login, r.previous) !== r.prompt
+          )
+            throw Error("续做评论已变更，停止投递");
+        }
+        prompt = r.prompt;
+      }
       if (!cp.sig && issue.updated_at !== stamp)
         throw Error("排队后 Issue 已被修改");
       if (!cp.sig) save({ sig, run: uid() });
@@ -764,40 +909,67 @@ export class Bridge {
           await verify();
           const folder = await createFolder();
           signal.throwIfAborted();
-          worker = await sys.start("worker", n, title, c.project);
-          await verify();
-          const prior = await readControls();
-          save({
-            controlId: prior.at(-1)?.id || 0,
-            phase: "active",
-            folder,
-            id: worker.meta.id,
-            started: Date.now(),
-          });
           try {
-            await worker.submit(
-              "项目授权范围 " +
-                JSON.stringify(c.scope) +
-                "。仅执行授权的项目任务，不访问凭据或无关文件，不直接向 GitHub 发帖。结束前将完整最终回答原文用 UTF-8 写入 final.md，聊天最终答复与文件一致。不要提交此文件。输出目录 " +
-                JSON.stringify(folder) +
-                "。任务 JSON " +
-                JSON.stringify(prompt),
-              signal,
+            worker = await sys.start(
+              "worker",
+              n,
+              title,
+              c.project,
+              cp.continuation?.source,
             );
-            log("已提交到执行终端");
           } catch (e) {
-            signal.throwIfAborted();
-            if (this.exit || !(e instanceof InputReadyTimeout)) throw e;
-            log(e.message);
+            if (!cp.continuation) throw e;
+            log("续做启动失败 " + String(e));
             save({
               phase: "delivery",
               blocked: true,
               messages: [
-                "执行终端在 30 秒内未识别到空白输入框，未提交任务。请检查 CodeAgent 登录状态、工作区信任提示和终端界面版本。\n\n<!-- codeagent:" +
+                "无法启动原会话，未提交新任务。请核对本机历史记录、会话占用、原项目和 Agent 配置。\n\n<!-- codeagent:" +
                   cp.run +
-                  ":input-timeout -->",
+                  ":resume-blocked -->",
               ],
             });
+          }
+          if (worker) {
+            await verify();
+            const prior = await readControls();
+            save({
+              controlId: prior.at(-1)?.id || 0,
+              phase: "active",
+              folder,
+              id: worker.meta.id,
+              started: Date.now(),
+            });
+            try {
+              await worker.submit(
+                "项目授权范围 " +
+                  JSON.stringify(c.scope) +
+                  "。仅执行授权的项目任务，不访问凭据或无关文件，不直接向 GitHub 发帖。结束前将完整最终回答原文用 UTF-8 写入 final.md，聊天最终答复与文件一致。不要提交此文件。输出目录 " +
+                  JSON.stringify(folder) +
+                  (cp.continuation
+                    ? "。这是续做，只执行本轮新指令，旧输出目录和旧任务不再使用。任务 JSON "
+                    : "。任务 JSON ") +
+                  JSON.stringify(prompt),
+                signal,
+              );
+              log("已提交到执行终端");
+            } catch (e) {
+              signal.throwIfAborted();
+              if (this.exit || !(e instanceof InputReadyTimeout)) throw e;
+              log(e.message);
+              save({
+                phase: "delivery",
+                blocked: true,
+                messages: [
+                  (cp.continuation
+                    ? "续做未能确认原会话 ID 或输入框，未提交任务。"
+                    : "执行终端在 30 秒内未识别到空白输入框，未提交任务。") +
+                    "请检查 CodeAgent 登录状态、工作区信任提示和终端界面版本。\n\n<!-- codeagent:" +
+                    cp.run +
+                    ":input-timeout -->",
+                ],
+              });
+            }
           }
         }
       }
@@ -1120,7 +1292,8 @@ export class Bridge {
         state_reason: cp.refused ? "not_planned" : "completed",
       });
       if (response.state !== "closed") throw new RemoteError("待确认关闭");
-      q.mark(n, cp.refused ? "refused" : "done");
+      if (cp.refused) q.mark(n, "refused");
+      else q.complete(n, cp);
       log("已回帖并关闭");
     } catch (cause) {
       if (signal.reason instanceof ManualStop) return;
