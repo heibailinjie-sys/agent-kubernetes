@@ -7,6 +7,8 @@ import {
   defaults,
   missingForWatch,
   decision,
+  progressReport,
+  toolHeader,
   parseIssue,
   scrub,
   pieces,
@@ -271,3 +273,149 @@ test("GitHub diagnostics classify network errors without exposing request data",
     ),
   );
 });
+
+test("review defaults and editable policies", () => {
+  const old = settings({});
+  assert.equal(old.review_in && old.review_out, true);
+  assert.equal(
+    settings({ ...cfg, prompt_in: " " }).prompt_in,
+    defaults.prompt_in,
+  );
+  assert.throws(() => settings({ ...cfg, prompt_out: "x".repeat(2001) }));
+  assert.throws(() => settings({ ...cfg, review_in: "false" }));
+  assert.equal(scrub("AK29-R7"), "AK29-R7");
+});
+test("review toggles independently route requests and keep local redaction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-review-"));
+  const prompts: string[] = [];
+  const system = {
+    ...sys,
+    start: async () =>
+      ({
+        state: { phase: "done" },
+        screen: "",
+        stop() {},
+        async submit(this: { screen: string }, prompt: string) {
+          prompts.push(prompt);
+          this.screen = "CA" + prompt.match(/编号 ([a-f0-9]+)/)![1] + " PASS";
+        },
+      }) as unknown as Agent,
+  };
+  const custom = settings({
+    ...cfg,
+    prompt_in: "in-rule\nline",
+    prompt_out: "out-rule",
+  });
+  const b = new Bridge(custom, "", dir, system);
+  const signal = new AbortController().signal;
+  try {
+    for (const input of [false, true])
+      for (const output of [false, true]) {
+        custom.review_in = input;
+        custom.review_out = output;
+        prompts.length = 0;
+        assert.equal(await b.review(1, "in", "hello", signal), "hello");
+        assert.equal(await b.review(1, "out", "AK29-R7", signal), "AK29-R7");
+        if (!output)
+          assert.equal(
+            await b.review(1, "out", "password=hidden", signal),
+            "[已脱敏]",
+          );
+        assert.equal(prompts.length, Number(input) + Number(output));
+        assert.equal(
+          prompts.some((p) => p.includes("in-rule\\nline")),
+          input,
+        );
+        assert.equal(
+          prompts.some((p) => p.includes("out-rule")),
+          output,
+        );
+      }
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+test("progress summarizes new public steps and only safe terminal headers", () => {
+  assert.equal(toolHeader("   ▸ Thought: Read private.md"), undefined);
+  assert.equal(
+    toolHeader('   ▸ ✦ Bash (ls -la "C:/Users/name")    2.1s   [Expand Ctrl+O]')
+      ?.detail,
+    "Bash · ls · 2.1s",
+  );
+  assert.equal(
+    toolHeader('   ▸ Glob "**/*" in C:/Users/name')?.detail,
+    "Glob · **/*",
+  );
+  assert.equal(
+    toolHeader("   → Read C:\\Users\\name\\README.md")?.detail,
+    "Read · README.md",
+  );
+  const raw =
+    "旧步骤\n依据：验证 README 标题格式后确认没有一级标题\n工具：Read README.md → 已检查\npassword=hidden\nThought: private";
+  const a = progressReport(1, raw, 1, ["Read · README.md"], ["Read"], "运行中");
+  assert.match(a.text, /没有一级标题/);
+  assert.match(a.text, /已检查/);
+  assert.doesNotMatch(a.text, /hidden|旧步骤|private/);
+  assert.doesNotMatch(
+    progressReport(2, raw, a.offset, [], ["Read"], "运行中").text,
+    /已检查/,
+  );
+});
+test(
+  "resumed worker posts only new operations and redacts progress and final with both AI checks off",
+  { timeout: 8000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-progress-"));
+    const messages: string[] = [];
+    const worker = new Agent(metadata("worker", 3, "demo", dir), () => {});
+    Object.assign(worker.state, {
+      phase: "running",
+      label: "运行中",
+      actions: [
+        { seq: 1, detail: "old.py" },
+        { seq: 2, detail: "Read · README.md" },
+      ],
+    });
+    writeFileSync(
+      join(dir, "progress.txt"),
+      "之前\n工具：读取文档完成\npassword=hidden",
+    );
+    writeFileSync(join(dir, "final.md"), "AK29-R7\npassword=hidden");
+    const b = new Bridge(
+      { ...cfg, review_in: false, review_out: false },
+      "",
+      dir,
+      { ...sys, find: () => worker },
+      async (u, opt) => {
+        if (opt?.method === "POST") {
+          const obj = JSON.parse(String(opt.body));
+          messages.push(obj.body);
+          worker.state.phase = "done";
+          return Response.json(obj);
+        }
+        if (opt?.method === "PATCH") return Response.json({ state: "closed" });
+        return Response.json(String(u).includes("comments") ? [] : issue);
+      },
+    );
+    try {
+      b.queue.save(3, {
+        phase: "active",
+        started: Date.now() - 61000,
+        offset: 1,
+        toolSeq: 1,
+        id: worker.meta.id,
+        folder: dir,
+      });
+      await b.execute(3, "v1");
+      assert.equal(messages.length, 2);
+      assert.match(messages[0], /读取文档完成/);
+      assert.match(messages[0], /Read · README.md/);
+      assert.match(messages[1], /AK29-R7/);
+      assert.doesNotMatch(messages.join(""), /之前|old.py|hidden/);
+    } finally {
+      b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  },
+);

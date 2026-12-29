@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { spawn } from "node-pty";
 import { join, extname, isAbsolute } from "node:path";
 import { existsSync } from "node:fs";
-import { identify, Meta } from "./core";
+import { identify, Meta, toolHeader } from "./core";
 
 function command(input: string) {
   if (process.platform !== "win32")
@@ -85,6 +85,9 @@ async function start() {
     pending = false;
   const changes: string[] = [],
     tools = new Set<string>();
+  const actions: { seq: number; detail: string }[] = [];
+  let seq = 0,
+    visible = new Set<string>();
   function send(packet: any) {
     if (conn?.writable) conn.write(JSON.stringify(packet) + "\n");
   }
@@ -114,12 +117,18 @@ async function start() {
     }
     if (next.phase === "running") {
       pending = false;
+      const current = new Set<string>();
       for (const l of lines) {
-        const tool = l.match(
-          /^\s*[▸✦✧→●\s]+(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b/,
-        );
-        if (tool) tools.add(tool[1]);
+        const tool = toolHeader(l);
+        if (!tool) continue;
+        tools.add(tool.name);
+        if (!manual && !visible.has(tool.detail) && !current.has(tool.detail)) {
+          actions.push({ seq: ++seq, detail: tool.detail });
+          if (actions.length > 40) actions.shift();
+        }
+        current.add(tool.detail);
       }
+      visible = current;
     }
     info = next;
   }
@@ -131,6 +140,7 @@ async function start() {
         manual,
         pid: p.pid,
         tools: [...tools],
+        actions,
         changes,
         cols: term.cols,
         rows: term.rows,

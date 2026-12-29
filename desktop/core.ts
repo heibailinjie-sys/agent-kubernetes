@@ -14,6 +14,10 @@ export type Config = {
   agent: string;
   review_agent: string;
   review_timeout: number;
+  review_in: boolean;
+  review_out: boolean;
+  prompt_in: string;
+  prompt_out: string;
   browser: boolean;
   auto: boolean;
   poll: number;
@@ -27,6 +31,12 @@ export const defaults: Config = {
   agent: "",
   review_agent: "",
   review_timeout: 45,
+  review_in: true,
+  review_out: true,
+  prompt_in:
+    "项目范围内的开发、排查、测试、实验和报告默认通过。正常读取项目文件、运行项目命令、写入本次结果目录均可。仅在任务越权或有明确风险时拒绝，例如窥探无关文件、获取凭据、越权删除、绕过授权或向未授权目标外发数据。",
+  prompt_out:
+    "默认通过。仅遮盖确实包含密码、私钥、访问令牌、会话凭据等秘密的行。任务编号（例如 AK29-R7）、Issue 编号、提交哈希、IP、实验室路径、工具名、性能数据及已脱敏占位符本身都不是秘密，原样保留。不要仅凭字符串形状或提到凭据就遮盖。只有无法安全逐行遮盖时才拒绝。",
   browser: true,
   auto: false,
   poll: 5,
@@ -51,6 +61,10 @@ export function settings(input: any): Config {
     if (typeof x !== typeof c[key]) throw Error("设置类型不正确 " + key);
     c[key] = typeof x === "string" ? x.trim() : x;
   }
+  for (const key of ["prompt_in", "prompt_out"] as const) {
+    if (!c[key]) c[key] = defaults[key];
+    if (c[key].length > 2000) throw Error("每个审查提示词最多 2000 字符");
+  }
   if (
     !Array.isArray(c.authors) ||
     c.authors.some((v: unknown) => typeof v !== "string" || !/^[\w-]+$/.test(v))
@@ -72,7 +86,7 @@ export function settings(input: any): Config {
   for (const [label, p, folder] of [
     ["项目", c.project, true],
     ["执行入口", c.agent, false],
-    ["审查入口", c.review_agent, false],
+    ["审查入口", (c.review_in || c.review_out) && c.review_agent, false],
   ] as const) {
     if (
       p &&
@@ -162,6 +176,7 @@ export type Status = ReturnType<typeof identify> & {
   manual: boolean;
   pid: number;
   tools: string[];
+  actions?: { seq: number; detail: string }[];
   changes: string[];
   cols: number;
   rows: number;
@@ -234,4 +249,64 @@ export function decision(
     lines[n - 1] = "[已脱敏]";
   }
   return lines.join("\n");
+}
+
+// Only extract a tool header. Never forward screen lines, command arguments or tool output.
+export function toolHeader(line: string) {
+  const match = line.match(
+    /^\s*[▸✦✧→●\s]+(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/,
+  );
+  if (!match) return;
+  const [, name, tail] = match;
+  const args = tail.replace(/^[\s(:："'\x60]+/, "");
+  let target = "";
+  if (name === "Glob") {
+    target = args.match(/^([*?./\w-]{1,48})(?=["'\s]|$)/)?.[1] || "";
+  } else if (/^(Read|Write|Edit|Grep)$/.test(name)) {
+    target =
+      args.match(
+        /^(?:[\w.:/\\-]*[/\\])?([\w.-]+\.(?:md|py|ts|tsx|js|cpp|cc|hpp|h|json|csv|txt|sh|yaml|yml|toml|db))(?=[\s)"'\x60,]|$)/i,
+      )?.[1] || "";
+  } else if (/^(Bash|PowerShell)$/.test(name)) {
+    target =
+      args.match(
+        /^(git (?:status|diff|log|show|grep)|npm (?:test|run|ci)|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path)\b/i,
+      )?.[1] || "";
+  }
+  const duration = tail.match(/\s(\d{1,5}(?:\.\d{1,3})?m?s)\s+\[Expand/)?.[1];
+  return {
+    name,
+    detail: [name, scrub(target).slice(0, 80), duration]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+export function progressReport(
+  minute: number,
+  raw: string,
+  offset: number,
+  details: string[],
+  tools: string[],
+  label: string,
+) {
+  const lines = scrub(raw)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const fresh = lines
+    .slice(offset > lines.length ? 0 : offset)
+    .filter((l) => !/^([▸\s]*Thought|思维链|内部推理|思考)\s*[:：]/i.test(l));
+  const items = fresh.slice(-8).map((l) => "- " + l.slice(0, 180));
+  const observed = [...new Set(details)].slice(-10);
+  const text = [
+    "**进度 · " + minute + " 分钟**",
+    "终端状态 · " + label,
+    items.length
+      ? "**本轮思路与进展**\n" + items.join("\n")
+      : "本轮尚无新的公开说明。",
+    observed.length
+      ? "**本轮工具操作**\n" + observed.map((x) => "- " + x).join("\n")
+      : "累计观测工具 · " + (tools.join("、") || "暂未识别"),
+  ].join("\n\n");
+  return { text: scrub(text), offset: lines.length };
 }

@@ -93,7 +93,7 @@ function home() {
     if (!last?.project) return prefs();
     if (
       confirm(
-        "调用实际 CodeAgent 阅读项目 README，测试两次审查与执行。只在本地预览回帖，不连接 GitHub。",
+        "调用实际 CodeAgent 阅读项目 README，按已保存的审查设置执行。只在本地预览回帖，不连接 GitHub。",
       )
     )
       req("test");
@@ -140,6 +140,10 @@ function home() {
     el("missing").textContent = d.missing.length
       ? "已保存的监听配置缺少 " + d.missing.join("、")
       : "";
+    const off = [!d.reviewIn && "入站", !d.reviewOut && "出站"].filter(Boolean);
+    if (off.length)
+      el("missing").textContent +=
+        (d.missing.length ? " · " : "") + off.join("、") + " AI 审查已关闭";
     el("listen").textContent = d.watch
       ? "暂停接单"
       : !d.missing.length
@@ -199,10 +203,19 @@ async function preferences() {
  <label class="wide">项目授权范围<textarea rows="2" id="scope" placeholder="允许处理的代码、文档和实验范围"></textarea></label>
  <label>轮询间隔（秒）<input type="number" min="5" max="300" id="poll" required></label><label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
  <label class="wide"><span id="tokenState">GitHub Token</span><input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限"></label>
- <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section></div>
+ <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
+ <section class="panel fields"><h2 class="wide">独立审查</h2>
+ <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
+ <label class="check"><input type="checkbox" id="review_in">入站审查 · 执行任务前</label>
+ <button class="push" type="button" id="reset_in">恢复入站默认</button>
+ <label class="wide">入站审查提示词<textarea id="prompt_in" rows="4" maxlength="2000"></textarea></label>
+ <label class="check"><input type="checkbox" id="review_out">出站审查 · 发布评论前</label>
+ <button class="push" type="button" id="reset_out">恢复出站默认</button>
+ <label class="wide">出站审查提示词<textarea id="prompt_out" rows="5" maxlength="2000"></textarea></label>
+ <small class="wide" id="reviewHint"></small></section></div>
  <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
   const fields =
-    "repo tag project agent review_agent authors scope poll review_timeout auto browser".split(
+    "repo tag project agent review_agent authors scope poll review_timeout auto browser review_in review_out prompt_in prompt_out".split(
       " ",
     );
   const input = (k: string) => el(k) as HTMLInputElement;
@@ -215,9 +228,25 @@ async function preferences() {
   }
   const data = await req("read");
   fill(data);
+  for (const side of ["in", "out"]) {
+    const key = "prompt_" + side;
+    el("reset_" + side).onclick = () => {
+      input(key).value = data.rules[key];
+      input(key).focus();
+    };
+  }
   if (data.hasToken) input("token").placeholder = "已加密保存，留空保留原值";
   else el("clearbox").style.display = "none";
   function refresh() {
+    el("reviewHint").textContent = [
+      !input("review_in").checked &&
+        "入站关闭后，匹配允许作者及格式的任务直接执行。",
+      !input("review_out").checked &&
+        "出站关闭后，进度和答复只做本地规则脱敏，可能遗漏敏感信息。",
+      "每条提示词最多 2000 字符。",
+    ]
+      .filter(Boolean)
+      .join(" ");
     const typed = !!input("token").value.trim();
     const clear = input("clear").checked;
     const hasToken = typed || (data.hasToken && !clear);

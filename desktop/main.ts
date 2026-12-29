@@ -239,6 +239,8 @@ function setup() {
         case "list":
           return {
             testing,
+            reviewIn: c.review_in,
+            reviewOut: c.review_out,
             missing: missingForWatch(c, !!token),
             agents: [...agents.values()]
               .filter((a) => !a.closed)
@@ -274,7 +276,15 @@ function setup() {
     if (key === "settings") {
       switch (op) {
         case "read":
-          return { ...c, hasToken: !!token, requiredForWatch };
+          return {
+            ...c,
+            hasToken: !!token,
+            requiredForWatch,
+            rules: {
+              prompt_in: defaults.prompt_in,
+              prompt_out: defaults.prompt_out,
+            },
+          };
         case "browse": {
           const r = await dialog.showOpenDialog(w, {
             properties: [arg === "project" ? "openDirectory" : "openFile"],
@@ -368,7 +378,7 @@ async function init() {
   const raw = get("settings");
   if (raw) {
     const saved = JSON.parse(raw);
-    c = saved.config;
+    c = { ...defaults, ...saved.config };
     try {
       if (saved.secret) token = decrypt(saved.secret);
     } catch {
