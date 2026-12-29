@@ -1,0 +1,9 @@
+bridge.json
+.env*
+.venv/
+__pycache__/
+*.pyc
+*.db*
+*.log
+.codeagent-result-*/
+.codeagent-bridge/
