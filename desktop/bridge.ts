@@ -47,6 +47,7 @@ type Check = {
   minute?: number;
   controlId?: number;
   paused?: boolean;
+  hadTakeover?: boolean;
   controlNotice?: string;
   blocked?: boolean;
   notice?: string;
@@ -611,8 +612,10 @@ export class Bridge {
       mkdirSync(folder);
       return folder;
     };
-    const readResult = async () =>
-      sys.files ? sys.files.read(cp.folder!) : read(cp.folder!, "final.md");
+    const readResult = async (allowMissing = false) =>
+      sys.files
+        ? sys.files.read(cp.folder!, allowMissing)
+        : read(cp.folder!, "final.md");
     const save = (fields: Check) => {
       signal.throwIfAborted();
       q.save(n, Object.assign(cp, fields));
@@ -886,7 +889,9 @@ export class Bridge {
         let finish = 0,
           last = 0,
           report: Promise<void> | undefined,
-          observed = false;
+          observed = !!cp.hadTakeover,
+          lastManual = false,
+          retryResult = 0;
         while (true) {
           await sleep(400);
           signal.throwIfAborted();
@@ -895,14 +900,24 @@ export class Bridge {
             return;
           }
           if (worker.closed || worker.error) throw Error("终端已退出或不可用");
-          if (worker.state.manual) {
-            finish = 0;
-            continue;
+          // Keyboard ownership only gates remote control, never observation or delivery.
+          const manual = worker.state.manual;
+          if (manual !== lastManual) {
+            lastManual = manual;
+            log(
+              manual
+                ? "人工接管，继续跟踪进度和完成状态"
+                : "已交还程序，恢复远程控制",
+            );
+            if (manual && !cp.hadTakeover) save({ hadTakeover: true });
+            if (!manual) retryResult = 0;
           }
+          if (manual) observed = true;
           if (
-            cp.controlNotice ||
-            worker.state.phase === "running" ||
-            worker.state.phase === "interrupted"
+            !manual &&
+            (cp.controlNotice ||
+              worker.state.phase === "running" ||
+              worker.state.phase === "interrupted")
           ) {
             try {
               await handleControl();
@@ -912,7 +927,7 @@ export class Bridge {
               log("控制消息处理失败 " + String(e));
               retryAt = Date.now() + c.poll * 1000;
             }
-            if (cp.controlNotice) {
+            if (cp.controlNotice && !worker.state.manual) {
               finish = 0;
               continue;
             }
@@ -920,7 +935,7 @@ export class Bridge {
           if (worker.state.phase === "interrupted") {
             if (!cp.paused) save({ paused: true });
             finish = 0;
-            continue;
+            if (!cp.hadTakeover) continue;
           }
           if (cp.paused && worker.state.phase === "running")
             save({ paused: false });
@@ -936,29 +951,57 @@ export class Bridge {
           if (worker.state.phase === "done") {
             finish = finish || Date.now();
             if (Date.now() - finish < 1000) continue;
-            if (report) await report;
-            const result = await readResult();
-            if (!result.trim()) throw Error("未生成完整 final.md，未回帖");
-            save({ phase: "ready", digest: hash(result) });
-            break;
+            if (Date.now() >= retryResult) {
+              if (report) await report;
+              if (worker.state.phase !== "done") {
+                finish = 0;
+                continue;
+              }
+              const result = await readResult(cp.hadTakeover);
+              if (worker.state.phase !== "done") {
+                finish = 0;
+                continue;
+              }
+              if (result.trim()) {
+                save({ phase: "ready", digest: hash(result) });
+                break;
+              }
+              if (!cp.hadTakeover) throw Error("未生成完整 final.md，未回帖");
+              // A manual turn may finish before the assigned task writes its result.
+              if (!retryResult) log("当前对话已结束，等待任务 final.md");
+              retryResult = Date.now() + 5000;
+            }
+          } else {
+            finish = 0;
+            retryResult = 0;
           }
-          finish = 0;
           if (observed && minute > Math.max(cp.minute || 0, last) && !report) {
             last = minute;
             const actions = worker.state.actions || [];
-            const summary = progressReport(
-              minute,
-              worker.state,
-              cp.toolSeq || 0,
-              c.show_thought,
-            );
+            const statusOnly = worker.state.manual || !!retryResult;
+            const summary = statusOnly
+              ? "**进度 · " +
+                minute +
+                " 分钟**\n\n终端状态 · " +
+                (worker.state.manual ? "人工接管中" : "程序控制") +
+                " · " +
+                (retryResult
+                  ? "当前对话已结束，等待任务 final.md"
+                  : worker.state.label)
+              : progressReport(
+                  minute,
+                  worker.state,
+                  cp.toolSeq || 0,
+                  c.show_thought,
+                );
             save({ minute });
             report = (async () => {
               await flushNotice();
               let body: string;
               try {
                 body = await this.review(n, "out", summary, signal);
-                body += await this.debugAttachment(n, worker, signal);
+                if (!statusOnly)
+                  body += await this.debugAttachment(n, worker, signal);
               } catch (e) {
                 signal.throwIfAborted();
                 log("进度审查失败 · " + String(e));

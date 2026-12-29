@@ -815,7 +815,9 @@ async function terminalWindow() {
       : review
         ? "独立审查中，关闭窗口不会中断审查。"
         : write
-          ? "支持直接在终端输入。运行中按 Enter 可能将指令排队。"
+          ? s.role === "worker"
+            ? "人工接管中，仍会回报状态并发布最终结果。交还程序后恢复远程控制。"
+            : "支持直接在终端输入。运行中按 Enter 可能将指令排队。"
           : "接管后可输入。关闭窗口会保留会话。";
     el("metrics").textContent =
       [

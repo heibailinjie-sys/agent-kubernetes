@@ -302,7 +302,7 @@ export function remoteFiles(r: Remote, project: string) {
       await run(r, "umask 077; mkdir -- " + quote(folder));
       return folder;
     },
-    async read(folder: string) {
+    async read(folder: string, allowMissing = false) {
       if (
         (posix.dirname(folder) !==
           posix.normalize(project).replace(/\/$/, "") &&
@@ -314,7 +314,11 @@ export function remoteFiles(r: Remote, project: string) {
         r,
         "set -e; d=" +
           quote(folder) +
-          '; f="$d/final.md"; test ! -L "$d" && test ! -L "$f" && test -f "$f" && test "$(stat -c %h -- "$f")" = 1 && head -c 1000001 -- "$f"',
+          '; f="$d/final.md"; test ! -L "$d" && test ! -L "$f" && ' +
+          (allowMissing
+            ? 'if test -d "$d" && test -x "$d" && test ! -e "$f"; then exit 0; fi && '
+            : "") +
+          'test -f "$f" && test "$(stat -c %h -- "$f")" = 1 && head -c 1000001 -- "$f"',
       );
       return data.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
     },

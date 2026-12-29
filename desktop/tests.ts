@@ -587,6 +587,77 @@ test(
   },
 );
 
+for (const scenario of [
+  "接管中完成",
+  "交还后完成",
+  "临时对话先结束",
+  "交还后继续报进度",
+]) {
+  test("人工接管 · " + scenario, { timeout: 12000 }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-manual-"));
+    const worker = new Agent(metadata("worker", 3, "demo", dir), () => {});
+    const messages: string[] = [];
+    let closed = 0;
+    const missing = scenario === "临时对话先结束";
+    const returned = scenario === "交还后继续报进度";
+    Object.assign(worker.state, {
+      manual: !returned,
+      phase: missing ? "done" : returned ? "idle" : "running",
+      label: returned ? "等待输入" : "运行中",
+      latest: { text: "private-input", at: Date.now() },
+    });
+    const b = new Bridge(
+      {
+        ...cfg,
+        review_in: false,
+        review_out: false,
+        debug: false,
+        show_thought: true,
+      },
+      "",
+      dir,
+      { ...sys, find: () => worker },
+      async (u, opt) => {
+        if (opt?.method === "POST") {
+          const obj = JSON.parse(String(opt.body));
+          messages.push(obj.body);
+          if (messages.length === 1) {
+            if (scenario !== "接管中完成") worker.state.manual = false;
+            writeFileSync(join(dir, "final.md"), "TASK-OK\npassword=hidden");
+            worker.state.phase = "done";
+          }
+          return Response.json(obj);
+        }
+        if (opt?.method === "PATCH") {
+          closed++;
+          return Response.json({ state: "closed" });
+        }
+        return Response.json(String(u).includes("comments") ? [] : issue);
+      },
+    );
+    try {
+      b.queue.save(3, {
+        phase: "active",
+        started: Date.now() - 61000,
+        id: worker.meta.id,
+        folder: dir,
+        hadTakeover: returned,
+      });
+      await b.execute(3, "v1");
+      assert.equal(messages.length, 2);
+      assert.match(messages[0], returned ? /等待输入/ : /人工接管中/);
+      if (missing) assert.match(messages[0], /等待任务 final.md/);
+      if (!returned) assert.doesNotMatch(messages.join(""), /private-input/);
+      assert.match(messages[1], /TASK-OK/);
+      assert.doesNotMatch(messages[1], /hidden/);
+      assert.equal(closed, 1);
+    } finally {
+      b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  });
+}
+
 for (const stage of ["入站", "进度", "最终答复"])
   test(stage + "审查异常只报固定通知，不能泄漏内容或递归审查", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ak-fail-"));
@@ -700,6 +771,10 @@ test(
 );
 
 function checkDispatchRules(doc: string) {
+  assert.match(doc, /什么时候需要本地 Agent/);
+  assert.match(doc, /派单后必须持续跟踪/);
+  assert.match(doc, /sleep.*60 秒.*所有未结束/);
+  assert.doesNotMatch(doc, /按用户要求等待时/);
   assert.match(doc, /默认由 GPT 负责方案设计、项目源码修改与提交/);
   assert.match(doc, /除非用户明确授权本地 Agent 改源码/);
   assert.match(doc, /默认不修改项目源码/);
@@ -1695,11 +1770,13 @@ exec cat
       assert.equal(await probe(r, dir), "1.2615.02.05");
       const files = remoteFiles(r, dir),
         folder = await files.create(".codeagent-result-3-ab");
+      assert.equal(await files.read(folder, true), "");
       writeFileSync(join(folder, "final.md"), "result\r\n");
       assert.equal(await files.read(folder), "result\n");
       rmSync(join(folder, "final.md"));
       symlinkSync(join(dir, "env"), join(folder, "final.md"));
       await assert.rejects(files.read(folder));
+      await assert.rejects(files.read(folder, true));
       await a.connect("codeagent", r);
       for (let i = 0; i < 110 && !a.history.includes("ready-ssh"); i++)
         await sleep(100);
