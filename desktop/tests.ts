@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   defaults,
+  missingForWatch,
   decision,
   parseIssue,
   scrub,
@@ -25,6 +26,15 @@ const cfg = {
   scope: "README",
   project: tmpdir(),
 };
+test("监听只报告缺项，已存 Token 可复用", () => {
+  assert.deepEqual(missingForWatch(settings(cfg), true), []);
+  assert.deepEqual(missingForWatch(settings(cfg), false), ["GitHub Token"]);
+  assert.deepEqual(
+    missingForWatch(settings({ ...cfg, scope: "  ", authors: [] }), true),
+    ["允许派单的 GitHub 用户名", "项目授权范围"],
+  );
+  assert.equal(missingForWatch(defaults, false).length, 6);
+});
 const issue = {
   number: 3,
   id: 3,

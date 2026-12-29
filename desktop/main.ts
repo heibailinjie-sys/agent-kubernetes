@@ -10,7 +10,15 @@ import { join } from "node:path";
 import { readFileSync, writeFileSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { settings, defaults, Config, Role, Meta } from "./core";
+import {
+  missingForWatch,
+  requiredForWatch,
+  settings,
+  defaults,
+  Config,
+  Role,
+  Meta,
+} from "./core";
 import { Bridge, System } from "./bridge";
 import { Agent, metadata } from "./agents";
 const windows = new Map<string, BrowserWindow>();
@@ -207,8 +215,8 @@ function listen() {
   if (testing) throw Error("请等待本地联调结束");
   if (bridge?.listening) return;
   c = settings(c);
-  if (!(c.repo && c.tag && c.authors.length && c.scope && token && c.project))
-    throw Error("请先填写仓库、标记、作者、范围、项目目录及 GitHub Token");
+  const missing = missingForWatch(c, !!token);
+  if (missing.length) throw Error("已保存的设置缺少 " + missing.join("、"));
   bridge = new Bridge(c, token, home, sys);
   bridge.start();
   log("开始监听 " + c.repo);
@@ -228,6 +236,7 @@ function setup() {
         case "list":
           return {
             testing,
+            missing: missingForWatch(c, !!token),
             agents: [...agents.values()]
               .filter((a) => !a.closed)
               .map((a) => a.publicInfo()),
@@ -262,7 +271,7 @@ function setup() {
     if (key === "settings") {
       switch (op) {
         case "read":
-          return { ...c, hasToken: !!token };
+          return { ...c, hasToken: !!token, requiredForWatch };
         case "browse": {
           const r = await dialog.showOpenDialog(w, {
             properties: [arg === "project" ? "openDirectory" : "openFile"],
@@ -300,24 +309,21 @@ function setup() {
           if (testing || bridge?.listening)
             throw Error("请先在主窗口暂停接单并等待当前任务完成");
           const next = settings(arg);
+          if (arg.clear && arg.token?.trim())
+            throw Error("请取消清除选项后再更新 Token");
           const nextToken = arg.clear ? "" : arg.token?.trim() || token;
-          if (
-            next.auto &&
-            !(
-              next.repo &&
-              next.tag &&
-              next.authors.length &&
-              next.scope &&
-              nextToken &&
-              next.project
-            )
-          )
-            throw Error("自动监听需要完整设置和 Token");
+          const missing = missingForWatch(next, !!nextToken);
+          if (next.auto && missing.length)
+            throw Error("自动监听还缺少 " + missing.join("、"));
           const secret = nextToken ? encrypt(nextToken) : "";
           put("settings", JSON.stringify({ config: next, secret }));
           c = next;
           token = nextToken;
-          log("设置已保存");
+          log(
+            missing.length
+              ? "设置已保存，监听还缺少 " + missing.join("、")
+              : "设置已保存，监听配置已填齐",
+          );
           setTimeout(() => w.close(), 100);
           return true;
         }

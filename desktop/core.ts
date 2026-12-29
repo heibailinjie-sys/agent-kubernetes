@@ -31,6 +31,19 @@ export const defaults: Config = {
   auto: false,
   poll: 5,
 };
+export const requiredForWatch = {
+  repo: "仓库",
+  tag: "标题标记",
+  authors: "允许派单的 GitHub 用户名",
+  scope: "项目授权范围",
+  project: "项目目录",
+  token: "GitHub Token",
+};
+export function missingForWatch(c: Config, hasToken: boolean) {
+  return (Object.keys(requiredForWatch) as Array<keyof typeof requiredForWatch>)
+    .filter((k) => (k === "token" ? !hasToken : !c[k].length))
+    .map((k) => requiredForWatch[k]);
+}
 export function settings(input: any): Config {
   const c: any = { ...defaults };
   for (const key of Object.keys(c)) {

@@ -447,3 +447,17 @@ aside {
     padding: 19px;
   }
 }
+#missing:not(:empty) {
+  margin-top: 10px;
+  color: #924508;
+  font-size: 13px;
+}
+.fields .needed {
+  border-color: #c88135;
+}
+.actionbar button {
+  flex-shrink: 0;
+}
+#ready {
+  white-space: normal;
+}

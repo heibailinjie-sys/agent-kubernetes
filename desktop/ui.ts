@@ -81,7 +81,7 @@ function events(items: string[]) {
 function home() {
   content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div><button class="push bare" id="test">本地联调</button><button class="bare" id="settings">${icon("gear")} 设置</button><button class="primary" id="create">${icon("plus")} 新建会话</button></header>
  <div class="content"><section class="panel source row"><div class="sq">${icon("repo", 22)}</div><div class="slim"><h2 id="repo" class="cut"></h2><small id="path" class="cut"></small></div><span id="listener" class="pill push"></span><button id="listen">开始监听</button></section>
- <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
+ <div id="missing" role="status"></div><div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
  <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>已启动</span><span></span></div><div id="rows"></div></section>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
@@ -98,7 +98,8 @@ function home() {
     )
       req("test");
   };
-  el("listen").onclick = () => (last?.repo ? req("listen") : prefs());
+  el("listen").onclick = () =>
+    last && (last.watch || !last.missing.length) ? req("listen") : prefs();
   el("create").onclick = async () => {
     if (!last?.project) return prefs();
     const b = el("create") as HTMLButtonElement;
@@ -136,9 +137,12 @@ function home() {
       "pill push " +
       (d.watch ? (d.message.includes("已连接") ? "green" : "amber") : "");
     el("listener").textContent = d.message;
+    el("missing").textContent = d.missing.length
+      ? "已保存的监听配置缺少 " + d.missing.join("、")
+      : "";
     el("listen").textContent = d.watch
       ? "暂停接单"
-      : d.repo
+      : !d.missing.length
         ? "开始监听"
         : "前往设置";
     const sorted = d.agents.sort(
@@ -194,9 +198,9 @@ async function preferences() {
  <label class="wide">允许派单的 GitHub 用户名<input id="authors" placeholder="多个用户名用逗号分隔"></label>
  <label class="wide">项目授权范围<textarea rows="2" id="scope" placeholder="允许处理的代码、文档和实验范围"></textarea></label>
  <label>轮询间隔（秒）<input type="number" min="5" max="300" id="poll" required></label><label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
- <label class="wide">GitHub Token<input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限"></label>
+ <label class="wide"><span id="tokenState">GitHub Token</span><input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限"></label>
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section></div>
- <div class="actionbar row"><span class="sub">设置保存在本机，Token 使用系统加密保存</span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
+ <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
   const fields =
     "repo tag project agent review_agent authors scope poll review_timeout auto browser".split(
       " ",
@@ -213,11 +217,46 @@ async function preferences() {
   fill(data);
   if (data.hasToken) input("token").placeholder = "已加密保存，留空保留原值";
   else el("clearbox").style.display = "none";
+  function refresh() {
+    const typed = !!input("token").value.trim();
+    const clear = input("clear").checked;
+    const hasToken = typed || (data.hasToken && !clear);
+    el("tokenState").textContent =
+      "GitHub Token · " +
+      (typed
+        ? "待保存"
+        : clear
+          ? "保存时清除"
+          : data.hasToken
+            ? "已加密保存"
+            : "未设置");
+    const missing = Object.keys(data.requiredForWatch).filter((k) => {
+      const f = input(k);
+      const empty =
+        k === "token"
+          ? !hasToken
+          : k === "authors"
+            ? !/[^,，\s]/.test(f.value)
+            : !f.value.trim();
+      f.classList.toggle("needed", empty);
+      return empty;
+    });
+    el("ready").textContent =
+      typed && clear
+        ? "更新 Token 前请取消清除选项"
+        : missing.length
+          ? "监听还缺少 " +
+            missing.map((k) => data.requiredForWatch[k]).join("、")
+          : "监听配置已填齐，保存后生效";
+  }
+  refresh();
+  el("prefs").oninput = refresh;
   el("cancel").onclick = () => window.close();
   el("import").onclick = async () => {
     const c = await req("import");
     if (c) {
       fill(c);
+      refresh();
       toast("已填入配置，请核对后保存");
     }
   };
@@ -227,6 +266,7 @@ async function preferences() {
         const k = b.dataset.pick!,
           v = await req("browse", k);
         if (v) input(k).value = v;
+        refresh();
       }),
   );
   el("prefs").onsubmit = async (e) => {
