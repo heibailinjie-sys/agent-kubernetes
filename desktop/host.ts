@@ -1,5 +1,11 @@
 import { remoteTerminal, Remote } from "./remote";
-import { sleep, workspaceTrustPrompt, bypassPrompt } from "./core";
+import {
+  sleep,
+  workspaceTrustPrompt,
+  bypassPrompt,
+  terminalReply,
+  privateReviewPath,
+} from "./core";
 // Dedicated per-terminal child. No renderer, GitHub token or network listener.
 import { Terminal } from "@xterm/headless";
 import { createServer, Socket } from "node:net";
@@ -43,13 +49,17 @@ async function start() {
     tools = new Set<string>();
   const activity = new Activity();
   let dispatched = false;
-  let checkingStartup = meta.role === "worker" || meta.role === "manual";
-  let workspacePending = !!meta.remote;
+  const review = meta.role === "review";
+  let checkingStartup =
+    !review || (!!meta.remote && privateReviewPath(meta.cwd));
+  let workspacePending = !!meta.remote,
+    reportedReply = false,
+    workspaceSeen = false;
   let downCount = 0,
     lastDown = 0;
   let warningSeen = false,
     accepted = false;
-  const settleMs = () => (checkingStartup && !accepted ? 1800 : 800);
+  const settleMs = () => (checkingStartup && !review && !accepted ? 1800 : 800);
   const startupDeadline = Date.now() + 30000;
   let candidate = "";
   function checkStartup() {
@@ -68,23 +78,46 @@ async function start() {
     // The splash input box can render before the modal.
     if (info.phase === "idle") {
       candidate = "";
-      workspacePending = false;
       return;
     }
     // Re-read the live screen after each key. Never send Down and Enter together.
-    const lines = screen();
+    // A resize can wrap the close glyph or separator onto the next physical
+    // row. Join only soft wraps reported by xterm, preserving actual newlines.
+    const lines: string[] = [];
+    const buffer = term.buffer.active;
+    for (const [i, line] of screen().entries()) {
+      if (i && buffer.getLine(buffer.baseY + i)?.isWrapped)
+        lines[lines.length - 1] += line;
+      else lines.push(line);
+    }
     const current = lines.join("\n");
     if (candidate !== current) {
       candidate = current;
       return;
     }
+    if (
+      workspacePending &&
+      !workspaceSeen &&
+      lines.some((l) => l.trimStart().startsWith("Accessing workspace:"))
+    ) {
+      workspaceSeen = true;
+      change(
+        workspaceTrustPrompt(lines, meta.cwd)
+          ? "启动检查 · 已核对工作区提示"
+          : "启动检查 · 工作区路径、风险提示或选项不匹配，等待完整画面",
+      );
+    }
     if (workspacePending && workspaceTrustPrompt(lines, meta.cwd)) {
       workspacePending = false;
       p.write("\r");
-      change("已自动确认 Linux 项目目录信任提示");
+      change(
+        review
+          ? "已自动确认 Linux 独立审查目录信任提示"
+          : "已自动确认 Linux 项目目录信任提示",
+      );
       return;
     }
-    if (accepted) return;
+    if (review || accepted) return;
     const action = bypassPrompt(lines);
     if (
       !warningSeen &&
@@ -175,7 +208,7 @@ async function start() {
     send({
       status: {
         ...info,
-        startupProtocol: 2,
+        startupProtocol: 3,
         manual,
         pid: p.pid,
         tools: [...tools],
@@ -291,13 +324,25 @@ async function start() {
       manual &&
       m.op === "key" &&
       typeof m.text === "string" &&
-      /^(?:\x1b\[(?:[?>]?[\d;]+c|\??\d+;\d+R|0n))+$/.test(m.text)
+      terminalReply(m.text)
     ) {
       p.write(m.text);
+      if (checkingStartup && !reportedReply) {
+        reportedReply = true;
+        change("启动检查 · 已转发终端自动应答，继续检查");
+      }
       return;
     }
     if (checkingStartup && ["mode", "key", "prompt"].includes(m.op))
-      change("Bypass · 人工操作，停止启动检查");
+      change(
+        "启动检查 · " +
+          (m.op === "mode"
+            ? "切换控制权"
+            : m.op === "prompt"
+              ? "输入框提交"
+              : "终端按键或粘贴") +
+          "，停止启动检查",
+      );
     if (m.op === "mode" && meta.role !== "review") {
       checkingStartup = false;
       manual = !!m.manual;

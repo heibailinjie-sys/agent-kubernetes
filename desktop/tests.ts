@@ -1,7 +1,14 @@
 import { controlCommand, Presence, statusTitle } from "./collaboration";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import {
+  existsSync,
+  statSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +16,8 @@ import {
   profileTemplate,
   workspaceTrustPrompt,
   bypassPrompt,
+  terminalReply,
+  privateReviewPath,
   defaults,
   missingForWatch,
   decision,
@@ -1532,6 +1541,66 @@ function trustScreen(cwd: string) {
     "Select option ↑ ↓ | Scroll risks Ctrl+↑ ↓ | Confirm Enter | No, exit Esc",
   ];
 }
+function compactTrust(cwd: string) {
+  const lines = trustScreen(cwd);
+  lines[0] += "                         ✕";
+  lines[6] = lines[6].replace("▲", "⚠");
+  lines.splice(
+    -1,
+    1,
+    "─".repeat(130),
+    "Select option ↑↓ | Scroll risks Ctrl+↑ ↓ | Confirm enter | No, exit esc",
+  );
+  return lines;
+}
+test("启动检查 v3 区分 xterm 焦点、配色、模式回复与人工输入", () => {
+  const color = "\x1b]11;rgb:1010/1818/2727\x1b\\";
+  for (const reply of [
+    "\x1b[I",
+    "\x1b[O",
+    color,
+    "\x1b[?2026;2$y",
+    "\x1b[8;24;136t",
+    color + "\x1b[17;23R",
+  ])
+    assert.ok(terminalReply(reply));
+  for (const input of [
+    "\r",
+    "\x1b[B",
+    "\x1b",
+    "abc",
+    color + "x",
+    "\x1b[200~paste\x1b[201~",
+  ])
+    assert.ok(!terminalReply(input));
+  const wrapped = bypassScreen(2)
+    .map((l) =>
+      l
+        .replace(" ".repeat(80) + "✕", " ".repeat(74) + "✕")
+        .replace("─".repeat(136), "─".repeat(130)),
+    )
+    .join("\n")
+    .replace("if damaged.", "if\ndamaged.")
+    .split("\n");
+  assert.equal(bypassPrompt(wrapped), "accept");
+});
+test("新工作区布局仅在匹配目录中确认，拒绝共享 /tmp 和附加风险", () => {
+  const dir = "/tmp/ak-review-" + uid();
+  assert.ok(privateReviewPath(dir));
+  assert.ok(!privateReviewPath("/tmp"));
+  assert.ok(workspaceTrustPrompt(compactTrust(dir), dir));
+  assert.ok(workspaceTrustPrompt(compactTrust("/data1"), "/data1"));
+  assert.ok(!workspaceTrustPrompt(compactTrust("/tmp"), "/tmp"));
+  assert.ok(!workspaceTrustPrompt(compactTrust("/tmp"), dir));
+  assert.ok(
+    !workspaceTrustPrompt(
+      compactTrust(dir).map((l) =>
+        l.replace("No additional risks detected.", "Unexpected risk."),
+      ),
+      dir,
+    ),
+  );
+});
 test("Linux 首次信任仅匹配本项目、完整提示和默认 Yes 选项", () => {
   const lines = trustScreen("/data1");
   assert.ok(workspaceTrustPrompt(lines, "/data1/"));
@@ -1617,7 +1686,7 @@ test("连接测试区分字段、网络和容器故障，错误消息不回显�
 });
 test(
   "SSH 真实握手、指纹锁定、模拟 Docker、远程结果与独立进程退出核验",
-  { skip: process.platform !== "linux", timeout: 35000 },
+  { skip: process.platform !== "linux", timeout: 50000 },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ak-ssh 'dir-"));
     const key = generateKeyPairSync("rsa", {
@@ -1805,6 +1874,77 @@ exec cat
       for (let i = 0; i < 100 && !a.closed; i++) await sleep(100);
       assert.ok(a.confirmedAt);
       assert.throws(() => process.kill(a.state.pid, 0), { code: "ESRCH" });
+      const privateDir = "/tmp/ak-review-" + uid();
+      const reviewer = new Agent(
+        metadata("review", 5, "review", privateDir),
+        () => {},
+      );
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/bin/bash
+[[ "$#" == 0 && "$PWD" == "${privateDir}" ]] || exit 20
+cat <<'NOTICE'
+${compactTrust(privateDir).join("\r\n")}
+NOTICE
+IFS= read -r -n 1 key
+[[ "$key" == $'\\r' ]] || exit 21
+echo private-review-ready
+exec cat
+`,
+      );
+      try {
+        await reviewer.connect("codeagent", r);
+        for (
+          let i = 0;
+          i < 50 && !reviewer.history.includes("private-review-ready");
+          i++
+        )
+          await sleep(100);
+        assert.match(reviewer.history, /private-review-ready/);
+        assert.equal(statSync(privateDir).mode & 0o777, 0o700);
+      } finally {
+        reviewer.stop();
+        for (
+          let i = 0;
+          i < 100 && (!reviewer.closed || existsSync(privateDir));
+          i++
+        )
+          await sleep(100);
+      }
+      assert.ok(!existsSync(privateDir));
+      const manual = new Agent(
+        metadata("manual", 0, "auto replies", dir),
+        () => {},
+      );
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/bin/bash
+IFS= read -r -N 3 reply
+[[ "$reply" == $'\\033[I' ]] || exit 20
+cat <<'PROMPT'
+${bypassScreen(2).slice(14, 29).join("\r\n").replace("if damaged.", "if\r\ndamaged.")}
+PROMPT
+IFS= read -r -n 1 key
+[[ "$key" == $'\\r' ]] || exit 21
+echo bypass-manual-ready
+exec cat
+`,
+      );
+      try {
+        await manual.connect("codeagent", r);
+        manual.send({ op: "resize", cols: 136, rows: 24 });
+        manual.send({ op: "key", text: "\x1b[I" });
+        for (
+          let i = 0;
+          i < 50 && !manual.history.includes("bypass-manual-ready");
+          i++
+        )
+          await sleep(100);
+        assert.match(manual.history, /bypass-manual-ready/);
+      } finally {
+        manual.stop();
+        for (let i = 0; i < 100 && !manual.closed; i++) await sleep(100);
+      }
       // Deliver the same screen only after the user takes over.
       const taken = new Agent(
         metadata("worker", 4, "manual takeover", dir),

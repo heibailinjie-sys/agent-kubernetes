@@ -515,7 +515,9 @@ export class Bridge {
       return dir === "out" ? scrub(text) : text;
     }
     const nonce = uid().slice(0, 10),
-      folder = this.sys.files ? "/tmp" : join(this.queue.dir, "review");
+      folder = this.sys.files
+        ? "/tmp/ak-review-" + uid()
+        : join(this.queue.dir, "review");
     if (!this.sys.files) mkdirSync(folder, { recursive: true });
     const rule =
       dir === "in"

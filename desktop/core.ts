@@ -185,11 +185,27 @@ export function bypassPrompt(lines: string[]) {
   )
     return "accept";
 }
-// Only the launch screen of the configured Linux project is eligible.
+// xterm onData includes protocol replies as well as user keystrokes.
+// Match complete replies only. Never treat arrows, Enter or pasted text as replies.
+export function terminalReply(text: string) {
+  return (
+    text.length <= 4096 &&
+    /^(?:\x1b(?:\[(?:[IO]|[?>]?[\d;]+c|\??\d+;\d+R|0n|\??\d+;\d+\$y|[468];\d+;\d+t)|\](?:1[012]|4;\d+);rgb:[\da-fA-F]{1,4}\/[\da-fA-F]{1,4}\/[\da-fA-F]{1,4}(?:\x1b\\|\x07)))+$/.test(
+      text,
+    )
+  );
+}
+export function privateReviewPath(path: string) {
+  return /^\/tmp\/ak-review-[a-f0-9]{32}$/.test(path);
+}
+// Only the configured project or the newly created private review directory is eligible.
 export function workspaceTrustPrompt(lines: string[], cwd: string) {
-  if (!posix.isAbsolute(cwd)) return false;
+  if (!posix.isAbsolute(cwd) || /^\/tmp\/?$/.test(posix.normalize(cwd)))
+    return false;
   const rows = lines.map((l) => l.trim()).filter(Boolean);
-  const heading = rows.findIndex((l) => l === "Accessing workspace:");
+  const heading = rows.findIndex((l) =>
+    /^Accessing workspace:(?:\s+✕)?$/.test(l),
+  );
   if (
     heading < 0 ||
     rows[heading + 1] !== (posix.normalize(cwd).replace(/\/$/, "") || "/")
@@ -201,10 +217,11 @@ export function workspaceTrustPrompt(lines: string[], cwd: string) {
   if (yes <= heading + 2 || rows[yes + 1] !== "No, exit") return false;
   const footer = rows
     .slice(yes + 2)
+    .filter((l, i) => i !== 0 || !/^─{10,}$/.test(l))
     .join(" ")
     .replace(/\s+/g, " ");
   if (
-    !/^Select option ↑ ↓ \| (?:Scroll risks Ctrl\+↑ ↓ \| )?Confirm Enter \| No, exit Esc$/.test(
+    !/^Select option ↑\s*↓ \| (?:Scroll risks Ctrl\+↑\s*↓ \| )?Confirm Enter \| No, exit Esc$/i.test(
       footer,
     )
   )
@@ -213,6 +230,7 @@ export function workspaceTrustPrompt(lines: string[], cwd: string) {
   const notice = rows
     .slice(heading + 2, yes)
     .join("")
+    .replace(/⚠\uFE0F?/g, "▲")
     .replace(/\s/g, "");
   const intro =
     "Quick safety check: Is this a project you created or one you trust? If not, review what's in this folder first.";

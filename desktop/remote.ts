@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { posix } from "node:path";
 import { parseVersion, sessionArgs } from "./codeagent";
-import { sleep, type Role } from "./core";
+import { sleep, privateReviewPath, type Role } from "./core";
 
 export type Endpoint = {
   host: string;
@@ -362,9 +362,15 @@ export async function remoteTerminal(
   role: Role,
 ) {
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("无效会话标识");
+  const review = role === "review";
+  if (review && !privateReviewPath(cwd))
+    throw Error("独立审查必须使用新的私有目录");
   const ssh = await connect(r);
   const marker = "AK-" + id + ":";
   const script =
+    (review
+      ? "umask 077; mkdir -m 700 -- " + quote(cwd) + " || exit 2; "
+      : "") +
     "cd -- " +
     quote(cwd) +
     " || exit 2; s=$(cat /proc/$$/stat) || exit 2; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); printf '\\n" +
@@ -388,9 +394,20 @@ export async function remoteTerminal(
     try {
       for (let i = 0; i < 2; i++) {
         try {
+          const check = processScript(pid, start, stopping || closed);
+          // The host exits immediately after confirmation. Clean up in the same
+          // SSH command, only after PID verification and only if still empty.
           const state = await run(
             r,
-            processScript(pid, start, stopping || closed),
+            review
+              ? "status=$(\n" +
+                  check +
+                  "\n) || exit 2\n" +
+                  'if [ "$status" = gone ]; then rmdir -- ' +
+                  quote(cwd) +
+                  " 2>/dev/null || true; fi\n" +
+                  'echo "$status"'
+              : check,
           );
           if (state.trim() === "gone") {
             confirmed = true;
@@ -416,7 +433,7 @@ export async function remoteTerminal(
       const timer = setTimeout(fail, 12000);
       ssh.once("close", fail);
       ssh.exec(
-        docker(r, script, true, cwd),
+        docker(r, script, true, review ? "" : cwd),
         { pty: { term: "xterm-256color", cols: 142, rows: 42 } },
         (err, stream) => {
           if (err || closed) return fail();
