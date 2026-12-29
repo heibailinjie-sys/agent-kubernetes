@@ -22,7 +22,7 @@ import { readFileSync, writeFileSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import {
-  commonSwitches,
+  restoreConfig,
   missingForWatch,
   requiredForWatch,
   settings,
@@ -47,7 +47,7 @@ type Profile = {
 };
 let db: DatabaseSync,
   profiles: Profile[] = [];
-let selected = "default";
+const settingsPrefix = "settings:";
 let exiting = false,
   quitReady = false;
 const home = join(homedir(), ".codeagent-bridge");
@@ -94,12 +94,14 @@ function open(key: string) {
     return;
   }
   const main = key === "home",
-    prefs = key === "settings";
+    prefs = key.startsWith(settingsPrefix);
   const w = new BrowserWindow({
     title: main
       ? "Agent Kubernetes"
       : prefs
-        ? "设置"
+        ? key === settingsPrefix + "new"
+          ? "新增 Agent"
+          : "Agent 设置"
         : agents.get(key)?.meta.title,
     width: prefs ? 770 : main ? 1190 : 1390,
     height: prefs ? 850 : 840,
@@ -215,7 +217,6 @@ async function listen(p: Profile) {
     const sys = system(p);
     if (!sys.files) await checkCodeAgent();
     if (exiting) return;
-    Object.assign(c, switches());
     const b = new Bridge(c, decrypt(p.secret), home, sys, (url, init) =>
       net.fetch(String(url), init),
     );
@@ -244,26 +245,6 @@ function persist(next: Profile[]) {
     }),
   );
   profiles = next;
-}
-function switches() {
-  return commonSwitches(profiles.map((p) => p.config));
-}
-function changeSwitch(name: string, enabled: boolean) {
-  if (!Object.hasOwn(switches(), name) || typeof enabled !== "boolean")
-    throw Error("未知的共享开关");
-  const change = { [name]: enabled };
-  // Keep live Profile references used by listeners and in-flight starts.
-  const before = profiles.map((p) => ({
-    [name]: p.config[name as keyof Config],
-  }));
-  profiles.forEach((p) => Object.assign(p.config, change));
-  try {
-    persist(profiles);
-  } catch (error) {
-    profiles.forEach((p, i) => Object.assign(p.config, before[i]));
-    throw error;
-  }
-  for (const p of profiles) if (p.bridge) Object.assign(p.bridge.cfg, change);
 }
 function summary(p: Profile) {
   const c = p.config,
@@ -346,7 +327,11 @@ function setup() {
           logs,
         };
       if (op === "open") {
-        if (arg === "settings" || agents.has(arg)) open(arg);
+        if (agents.has(arg)) open(arg);
+        return;
+      }
+      if (op === "add") {
+        open(settingsPrefix + "new");
         return;
       }
       if (op === "skill") {
@@ -375,12 +360,7 @@ function setup() {
       const bridge = p.bridge;
       switch (op) {
         case "configure":
-          selected = p.id;
-          if (windows.has("settings"))
-            windows
-              .get("settings")!
-              .webContents.send("frame", { configure: p.id });
-          open("settings");
+          open(settingsPrefix + p.id);
           return;
         case "start":
           await listen(p);
@@ -398,11 +378,11 @@ function setup() {
           return;
       }
     }
-    if (key === "settings") {
+    if (key.startsWith(settingsPrefix)) {
+      // Bind reads, writes and credential reuse to the window that opened them.
+      const id = key.slice(settingsPrefix.length);
+      const profile = id === "new" ? undefined : getProfile(id);
       switch (op) {
-        case "switch":
-          changeSwitch(arg.name, arg.enabled);
-          return;
         case "version":
           try {
             return { version: (await checkCodeAgent(arg === true)).version };
@@ -410,25 +390,21 @@ function setup() {
             return { error: (e as Error).message };
           }
         case "test":
-          return testRemote(w, arg, arg.id ? getProfile(arg.id) : undefined);
+          return testRemote(w, arg, profile);
         case "remove": {
-          const p = getProfile(arg);
-          assertEditable(p);
-          if (profiles.length === 1)
-            throw Error("请保留一个 Agent，也可以直接修改其类型");
-          persist(profiles.filter((x) => x !== p));
-          selected = profiles[0].id;
+          if (!profile) throw Error("尚未保存此 Agent");
+          assertEditable(profile);
+          persist(profiles.filter((x) => x !== profile));
+          w.close();
           return;
         }
         case "read": {
-          const p = getProfile(arg || selected);
           return {
-            ...p.config,
-            id: p.id,
-            profiles: profiles.map(summary),
-            remote: p.remote,
-            hasPassword: !!p.password,
-            hasToken: !!p.secret,
+            ...(profile?.config ?? defaults),
+            id: profile?.id ?? "",
+            remote: profile?.remote,
+            hasPassword: !!profile?.password,
+            hasToken: !!profile?.secret,
             requiredForWatch,
             rules: {
               prompt_in: defaults.prompt_in,
@@ -461,30 +437,40 @@ function setup() {
           );
         }
         case "save": {
-          const old = arg.id ? getProfile(arg.id) : undefined;
+          const old = profile;
+          if (arg.id !== (old?.id ?? "")) throw Error("配置与当前窗口不匹配");
           if (old) assertEditable(old);
-          const next = settings({ ...arg, ...switches() }, !!arg.remote);
-          if (
+          const next = settings(arg, !!arg.remote);
+          const prev = old?.config ?? defaults;
+          const warnings = [
             next.debug &&
-            next.repo &&
-            (!old ||
-              old.config.repo !== next.repo ||
-              !arg.id ||
-              old.config.tag !== next.tag)
-          ) {
-            const choice = dialog.showMessageBoxSync(w, {
+              (!prev.debug ||
+                prev.repo !== next.repo ||
+                prev.tag !== next.tag ||
+                prev.review_out !== next.review_out) &&
+              "Debug 快照会将当前可见终端文本附到任务回帖，可能包含敏感信息。",
+            next.show_thought &&
+              !prev.show_thought &&
+              "进度回帖会包含可见的 Thought 摘录。",
+            !next.review_in &&
+              prev.review_in &&
+              "关闭入站审查后，符合派单规则的任务会直接执行。",
+            !next.review_out &&
+              prev.review_out &&
+              "关闭出站审查后，评论只做本地脱敏。",
+          ].filter(Boolean);
+          if (
+            warnings.length &&
+            !dialog.showMessageBoxSync(w, {
               type: "warning",
               buttons: ["取消", "保存配置"],
               defaultId: 0,
               cancelId: 0,
-              message: "所有 Agent 已开启 Debug",
-              detail:
-                "该 Agent 将在 " +
-                next.repo +
-                " 的任务评论中上传可见终端文本，可能包含敏感信息。",
-            });
-            if (!choice) return false;
-          }
+              message: "确认保存 " + (next.tag || "此 Agent") + " 的设置？",
+              detail: [next.repo, ...warnings].filter(Boolean).join("\n"),
+            })
+          )
+            return false;
           const remote = arg.remote ? endpoint(arg.remote) : undefined;
           if (
             profiles.some(
@@ -501,8 +487,7 @@ function setup() {
             ? ""
             : arg.token?.trim()
               ? encrypt(arg.token.trim())
-              : old?.secret ||
-                (arg.copyFrom ? getProfile(arg.copyFrom).secret : "");
+              : old?.secret || "";
           const missing = missingForWatch(next, !!secret);
           if (next.auto && missing.length)
             throw Error("自动监听还缺少 " + missing.join("、"));
@@ -529,9 +514,8 @@ function setup() {
               ? profiles.map((x) => (x === old ? updated : x))
               : [...profiles, updated],
           );
-          selected = updated.id;
           log((next.tag || "Agent") + " 设置已保存");
-          setTimeout(() => w.close(), 100);
+          w.close();
           return true;
         }
       }
@@ -587,27 +571,22 @@ async function init() {
   );
   const raw = get("settings");
   const saved = raw ? JSON.parse(raw) : {};
-  profiles = (
-    saved.profiles || [
-      {
-        id: "default",
-        config: saved.config,
-        secret: saved.secret || "",
-        password: "",
-      },
-    ]
-  ).map((p: Profile) => ({
+  const stored =
+    saved.profiles ??
+    (saved.config || saved.secret
+      ? [
+          {
+            id: "default",
+            config: saved.config,
+            secret: saved.secret || "",
+            password: "",
+          },
+        ]
+      : []);
+  profiles = stored.map((p: Profile) => ({
     ...p,
-    config: Object.fromEntries(
-      Object.keys(defaults).map((k) => [
-        k,
-        p.config?.[k as keyof Config] ?? defaults[k as keyof Config],
-      ]),
-    ),
+    config: restoreConfig(p.config),
   }));
-  const shared = switches();
-  for (const p of profiles) Object.assign(p.config, shared);
-  selected = profiles[0].id;
   if (profiles.some((p) => !p.remote))
     void checkCodeAgent().catch((e) => log(e.message));
   setup();

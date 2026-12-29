@@ -81,8 +81,8 @@ function events(items: string[]) {
 }
 function home() {
   content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div>
-  <span class="push sub" id="exportCount"></span><button id="skill" disabled title="导出全部已连接且心跳有效的 Agent">导出 Skill</button><button id="help" aria-haspopup="dialog">${icon("book", 18)} 使用说明</button><button class="bare" id="settings">${icon("gear")} 设置</button></header>
-  <div class="content"><div class="row"><h2>已注册 Agent</h2><span id="total" class="count"></span><button id="startAll" class="push">全部开始监听</button></div>
+  <span class="push sub" id="exportCount"></span><button id="skill" disabled title="导出全部已连接且心跳有效的 Agent">导出 Skill</button><button id="help" aria-haspopup="dialog">${icon("book", 18)} 使用说明</button></header>
+  <div class="content"><div class="row"><h2>已注册 Agent</h2><span id="total" class="count"></span><span class="push"></span><button id="startAll" hidden>全部开始监听</button><button class="primary" id="add">${icon("plus")} 新增 Agent</button></div>
   <div id="targets"></div>
   <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
@@ -90,8 +90,8 @@ function home() {
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
   let filter = "all",
     last: any;
-  const prefs = () => req("open", "settings");
-  el("settings").onclick = prefs;
+  const addAgent = () => req("add");
+  el("add").onclick = addAgent;
   const guide = document.createElement("dialog");
   guide.id = "guide";
   guide.setAttribute("aria-labelledby", "guideTitle");
@@ -104,10 +104,10 @@ function home() {
       <div><b>桌面程序与 Agent</b><span>接单、执行、回报</span></div>
     </div>
     <h2>先启动一个会话</h2>
-    <p>在实际执行任务的环境里安装并登录 CodeAgent。打开「设置」，选择 Windows 本机和项目目录，或选择 Linux 容器，填写宿主机 SSH 信息、容器名和容器内项目路径，核对指纹并测试连接。保存后点击该行的「新建会话」。手动使用无需配置 GitHub。</p>
+    <p>在实际执行任务的环境里安装并登录 CodeAgent。在主界面点击「新增 Agent」，选择 Windows 本机和项目目录，或选择 Linux 容器，填写宿主机 SSH 信息、容器名和容器内项目路径，核对指纹并测试连接。保存后点击该行的「新建会话」。手动使用无需配置 GitHub。</p>
     <h2>让 GPT 派发第一张任务单</h2>
     <ol>
-      <li><b>设置接单规则。</b>在设置里给 Agent 一个唯一标记，例如 <code>[local-agent]</code>。填写派单仓库（如 <code>team/project</code>）、允许创建任务的 GitHub 登录名、项目授权范围和对该仓库有 Issues 读写权限的 Token。字段旁的问号有填写示例。</li>
+      <li><b>设置接单规则。</b>在新建窗口或该行的齿轮设置中给 Agent 一个唯一标记，例如 <code>[local-agent]</code>。填写派单仓库（如 <code>team/project</code>）、允许创建任务的 GitHub 登录名、项目授权范围和对该仓库有 Issues 读写权限的 Token。字段旁的问号有填写示例。</li>
       <li><b>保存并开始监听。</b>点击对应行的「开始监听」，等状态变为「已连接」。程序会定期检查新 Issue。自动创建的在线状态单用于更新心跳，请保留它，另开任务单。</li>
       <li><b>把派单规则交给 GPT。</b>点击「导出 Skill」，将生成的 SKILL.md 提供给已连接 GitHub 且能创建 Issue 的 GPT。文件包含全部在线 Agent 的标记、仓库和授权范围。配置变化后重新导出。</li>
       <li><b>先试一个只读任务。</b>把下方标记换成自己的，再把这段话发给 GPT。请确保授权范围允许读取 README。
@@ -118,19 +118,19 @@ function home() {
      <p>保持桌面程序运行，查看「活动记录」。确认任务是在首次连接成功后新建的，仓库、创建者和唯一标记匹配。标题示例为「[local-agent] 读取 README 标题」，正文按 SKILL.md 中的模板填写。每个 Agent 依次处理任务，已连接时也可能正在忙。</p>
     </details>
     <details><summary>如何增加 Agent，控制哪些信息会上传？</summary>
-      <p>在「设置」中点「新增 Agent」，每个 Agent 使用不同的标记。不同 Agent 可并行执行，建议 Windows 和 Linux 合计同时活跃不超过 3 个。</p>
-      <p>「设置 → 全局设置」中的审查、Thought 摘录和 Debug 快照开关影响全部 Agent。能查看 Issue 的人都能看到回帖。请核对仓库权限，避免上传敏感信息，切勿把 Token 或密码写进任务。</p>
+      <p>在主界面点「新增 Agent」，每个 Agent 使用不同的标记。不同 Agent 可并行执行，建议 Windows 和 Linux 合计同时活跃不超过 3 个。</p>
+      <p>点击对应行的齿轮，在「执行、进度与审查」中设置该 Agent 的开关。修改已有配置前，先暂停该 Agent 接单并结束其会话。能查看 Issue 的人都能看到回帖。请核对仓库权限，避免上传敏感信息，切勿把 Token 或密码写进任务。</p>
     </details>
-  </div><div class="guide-foot row"><button class="primary push" id="guideSettings">打开设置 ${icon("arrow")}</button></div>`;
+  </div><div class="guide-foot row"><button class="primary push" id="guideAdd">新增 Agent ${icon("arrow")}</button></div>`;
   content.append(guide);
   el("help").onclick = () => {
     guide.showModal();
     guide.querySelector(".guide-body")!.scrollTop = 0;
   };
   el("closeGuide").onclick = () => guide.close();
-  el("guideSettings").onclick = () => {
+  el("guideAdd").onclick = () => {
     guide.close();
-    void prefs();
+    void addAgent();
   };
   el("skill").onclick = async () => {
     const n = await req("skill");
@@ -182,7 +182,6 @@ function home() {
   el("rows").onclick = (e) => {
     const b = (e.target as Element).closest("button");
     if (b?.dataset.id) req("open", b.dataset.id);
-    else if (b?.id === "config") prefs();
   };
   function render(snapshot: any) {
     if (!snapshot) return;
@@ -256,7 +255,7 @@ function home() {
           return `<button data-id="${esc(a.id)}" class="item ${a.phase === "running" ? "busy" : ""}"><span class="row slim"><span class="sq">${icon(a.role === "review" ? "shield" : "terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>PID ${a.pid || "…"} · ${a.manual ? "人工控制" : a.role === "review" ? "只读" : "程序控制"}</small></span></span><span>${roleName(a.role)}</span><span>${badge(a)}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${duration}</time>${icon("arrow")}</button>`;
         })
         .join("") ||
-      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "all" ? "暂无活跃会话" : "没有符合条件的会话"}</h2><p>${!d.project ? "先设置本地项目目录。之后可手动启动，或从 GitHub 接收任务。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "可新建手动会话，或开启 Issue 监听。"}</p>${!d.project ? '<button id="config" class="primary">配置工作目录</button>' : ""}</div>`;
+      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "all" ? "暂无活跃会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "可新建手动会话，或开启 Issue 监听。"}</p></div>`;
     if (el("rows").innerHTML !== html && !el("rows").matches(":active"))
       el("rows").innerHTML = html;
     el("events").innerHTML = events(d.logs) || "<small>暂无活动</small>";
@@ -272,13 +271,9 @@ function home() {
   update();
   setInterval(update, 950);
 }
-let selectProfile: (id: string) => void;
-let settingsRevision = 0;
-async function preferences(profileId?: string, adding = false) {
-  const revision = ++settingsRevision;
-  const data = await req("read", profileId);
-  if (revision !== settingsRevision) return;
-  window.scrollTo(0, 0);
+async function preferences() {
+  const data = await req("read");
+  const adding = !data.id;
   const guidance: Record<string, [string, string, string?]> = {
     tag: [
       "唯一标题标记",
@@ -378,15 +373,8 @@ async function preferences(profileId?: string, adding = false) {
       "发布前检查评论。关闭后只做本地脱敏，可能遗漏敏感信息。",
     ],
   ];
-  content.innerHTML = `<div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
- <details class="panel common">
-   <summary>全局设置 <span>适用于全部 Agent · 修改后自动保存</span></summary>
-   ${options.map(([key, label, hint]) => `<label class="check"><input type="checkbox" id="${key}"><span><b>${label}</b><small>${hint}</small></span></label>`).join("")}
- </details>
- <form id="prefs"><section class="panel fields"><div class="wide row"><h2>已保存的 Agent</h2><button type="button" id="add" class="push">＋ 新增 Agent</button></div>
- <div class="wide" id="profiles"></div>
- <div class="wide row"><h2 id="editing"></h2><button type="button" id="remove" class="push danger">删除配置</button></div>
- ${adding ? '<small class="wide">这是新增草稿。已沿用来源 Agent 的 GitHub 和审查设置，请核对授权范围。保存后会增加一条配置，原 Agent 保留。</small>' : ""}
+  content.innerHTML = `<div class="settings"><div class="row"><h1 class="cut">${adding ? "新增 Agent" : "设置 · " + esc(data.tag || data.remote?.container || "Windows 本机")}</h1><button type="button" id="import" class="push">导入旧配置</button></div>
+ <form id="prefs"><section class="panel fields"><div class="wide row"><h2>运行环境与项目</h2><button type="button" id="remove" class="push danger" ${adding ? "hidden" : ""}>删除配置</button></div>
  <label>运行环境<select id="kind"><option value="local">Windows 本机</option><option value="remote">Linux 容器 · SSH</option></select></label>
  ${field("tag", '<input id="tag" placeholder="[local-agent]">')}
  <div id="connection" class="wide fields">
@@ -408,6 +396,10 @@ async function preferences(profileId?: string, adding = false) {
  ${field("poll", '<input type="number" min="5" max="300" id="poll" required>')}<label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
  ${field("token", '<input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限">', true)}
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
+ <details class="panel common">
+   <summary>执行、进度与审查 <span>仅对当前 Agent 生效</span></summary>
+   ${options.map(([key, label, hint]) => `<label class="check"><input type="checkbox" id="${key}"><span><b>${label}</b><small>${hint}</small></span></label>`).join("")}
+ </details>
  <section class="panel fields"><h2 class="wide">独立审查</h2>
  <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
  <b>入站审查规则</b>
@@ -416,38 +408,8 @@ async function preferences(profileId?: string, adding = false) {
  <b>出站审查规则</b>
  <button class="push" type="button" id="reset_out">恢复出站默认</button>
  ${field("prompt_out", '<textarea id="prompt_out" rows="5" maxlength="2000"></textarea>', true)}
- <small class="wide">每条提示词最多 2000 字符。审查、Debug 和进度开关在本页顶部的「全局设置」中。</small></section>
- <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form></div>`;
-  for (const [name, label, hint] of options) {
-    const box = el(name) as HTMLInputElement;
-    box.checked = data[name];
-    box.onchange = async () => {
-      const enabled = box.checked;
-      const sensitive = enabled
-        ? ["debug", "show_thought"].includes(name)
-        : name.startsWith("review_");
-      if (
-        sensitive &&
-        !confirm(`确认对全部 Agent ${enabled ? "开启" : "关闭"}${label}？
-${hint}
-涉及仓库：${[...new Set(data.profiles.map((p: any) => p.repo).filter(Boolean))].join("、") || "尚未设置"}`)
-      ) {
-        box.checked = !enabled;
-        return;
-      }
-
-      box.disabled = true;
-      try {
-        await req("switch", { name, enabled });
-        toast("已保存，适用于所有 Agent");
-      } catch (error) {
-        box.checked = !enabled;
-        toast((error as Error).message);
-      } finally {
-        box.disabled = false;
-      }
-    };
-  }
+ <small class="wide">每条提示词最多 2000 字符。</small></section>
+ <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary" id="save">${adding ? "创建 Agent" : "保存设置"}</button></div></form></div>`;
   let activeTip: HTMLElement | undefined;
   const closeTip = () => {
     if (activeTip) activeTip.hidden = true;
@@ -483,9 +445,9 @@ ${hint}
     };
   }
   const fields =
-    "repo tag project authors scope poll review_timeout auto prompt_in prompt_out".split(
-      " ",
-    );
+    "repo tag project authors scope poll review_timeout auto prompt_in prompt_out"
+      .split(" ")
+      .concat(options.map(([key]) => key));
   const input = (k: string) => el(k) as HTMLInputElement;
   function fill(c: any) {
     for (const k of fields) {
@@ -498,65 +460,23 @@ ${hint}
     el("retry").style.display = "none";
     el("version").textContent = "正在检测 CodeAgent…";
     const result = await req("version", retry);
-    if (revision !== settingsRevision) return;
     el("version").textContent =
       result.error || "CodeAgent " + result.version + " · 执行和审查共用此版本";
     el("retry").style.display = result.error ? "" : "none";
   }
   el("retry").onclick = () => void showVersion(true);
-  const copyFrom = adding ? data.id : undefined;
-  el("profiles").innerHTML = data.profiles
-    .map(
-      (p: any) =>
-        `<button type="button" data-profile="${esc(p.id)}" aria-pressed="${!adding && p.id === data.id}"><b>${esc(p.tag || "未命名")}</b><span>${esc(p.location ? "Linux · " + p.location : "PC · Windows 本机")}</span></button>`,
-    )
-    .join("");
-  el("editing").textContent = adding
-    ? "新增 Agent · 未保存"
-    : "编辑 " + (data.tag || "未命名 Agent");
-  if (adding) {
-    el("add").hidden = true;
-    el("cancel").textContent = "取消新增";
-    el("prefs").querySelector(".primary")!.textContent = "保存新 Agent";
-  }
-  if (adding)
-    Object.assign(data, {
-      id: "",
-      remote: undefined,
-      hasPassword: false,
-      project: "",
-      tag: "",
-      auto: false,
-    });
-
   fill(data);
   const useRemote = () => input("kind").value === "remote";
-  input("kind").value = data.remote || adding ? "remote" : "local";
+  input("kind").value = data.remote ? "remote" : "local";
   const names = ["host", "port", "username", "container"];
   for (const k of names)
     input(k).value = data.remote?.[k] ?? (k === "port" ? 22 : "");
   let fingerprint = data.remote?.fingerprint || "";
-  let changed = false;
-  const canSwitch = () => !changed || confirm("放弃本页尚未保存的修改？");
-  selectProfile = (id: string) => {
-    if (id !== data.id && canSwitch()) void preferences(id);
-  };
-  el("profiles").onclick = (event) => {
-    const id = (event.target as Element).closest<HTMLButtonElement>("button")
-      ?.dataset.profile;
-    if (id) selectProfile(id);
-  };
-  el("add").onclick = () => {
-    if (canSwitch()) void preferences(data.id, true);
-  };
-  el("remove").style.display =
-    adding || data.profiles.length === 1 ? "none" : "";
   el("remove").onclick = async () => {
     if (
       confirm("删除此 Agent 的注册配置与已保存的凭据？不会删除容器或项目文件。")
     ) {
-      await req("remove", data.id);
-      await preferences();
+      await req("remove");
     }
   };
   if (data.hasPassword) input("password").placeholder = "已加密保存，留空保留";
@@ -609,13 +529,11 @@ ${hint}
         "",
       );
     } finally {
-      if (revision === settingsRevision) input("test").disabled = false;
+      input("test").disabled = false;
     }
   };
   el("prefs").addEventListener("input", (e) => {
     const id = (e.target as HTMLElement).id;
-    if (id === "profiles") return;
-    changed = true;
     if ([...names, "password", "project"].includes(id)) {
       edits++;
       if (["host", "port"].includes(id)) fingerprint = "";
@@ -625,15 +543,11 @@ ${hint}
   for (const side of ["in", "out"]) {
     const key = "prompt_" + side;
     el("reset_" + side).onclick = () => {
-      changed = true;
       input(key).value = data.rules[key];
       input(key).focus();
     };
   }
-  if (data.hasToken)
-    input("token").placeholder = adding
-      ? "留空沿用来源 Agent 的 GitHub Token"
-      : "已加密保存，留空保留原值";
+  if (data.hasToken) input("token").placeholder = "已加密保存，留空保留原值";
   else el("clearbox").style.display = "none";
   function refresh() {
     const typed = !!input("token").value.trim();
@@ -669,12 +583,10 @@ ${hint}
   }
   refresh();
   el("prefs").oninput = refresh;
-  el("cancel").onclick = () =>
-    adding ? selectProfile(copyFrom!) : window.close();
+  el("cancel").onclick = () => window.close();
   el("import").onclick = async () => {
     const c = await req("import");
     if (c) {
-      changed = true;
       fill(c);
       refresh();
       toast("已填入配置，请核对后保存");
@@ -703,13 +615,18 @@ ${hint}
               ? f.value.split(/[,，\s]+/).filter(Boolean)
               : f.value;
     }
-    await req("save", {
-      ...c,
-      id: data.id,
-      copyFrom,
-      remote: useRemote() ? target() : undefined,
-      password: useRemote() ? input("password").value : "",
-    });
+    if (input("save").disabled) return;
+    input("save").disabled = true;
+    try {
+      await req("save", {
+        ...c,
+        id: data.id,
+        remote: useRemote() ? target() : undefined,
+        password: useRemote() ? input("password").value : "",
+      });
+    } finally {
+      input("save").disabled = false;
+    }
   };
 }
 async function terminalWindow() {
@@ -891,10 +808,6 @@ async function terminalWindow() {
     }
   };
 }
-if (route === "settings") {
-  desk.frames((m) => {
-    if (m.configure) selectProfile?.(m.configure);
-  });
-  void preferences();
-} else if (route === "home") home();
+if (route.startsWith("settings:")) void preferences();
+else if (route === "home") home();
 else terminalWindow();

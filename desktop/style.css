@@ -518,8 +518,7 @@ aside {
   gap: 6px 10px;
 }
 .target-title h2,
-.location,
-#profiles button {
+.location {
   overflow-wrap: anywhere;
   white-space: normal;
 }
@@ -675,25 +674,6 @@ body:has(#guide[open]) {
 }
 .warn {
   color: #924508;
-}
-#profiles {
-  display: grid;
-  gap: 6px;
-}
-#profiles button {
-  justify-content: space-between;
-  text-align: left;
-  padding: 8px 12px;
-}
-#profiles span {
-  font-weight: 400;
-  color: var(--muted);
-  text-align: right;
-}
-#profiles [aria-pressed="true"] {
-  border-color: var(--blue);
-  color: var(--blue);
-  background: #f3f5ff;
 }
 .settings select {
   min-width: 0;

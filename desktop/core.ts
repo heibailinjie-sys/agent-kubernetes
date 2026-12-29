@@ -41,15 +41,14 @@ export const defaults: Config = {
   auto: false,
   poll: 10,
 };
-// Reconcile older profiles without enabling new disclosures or weakening review.
-export function commonSwitches(configs: Config[]) {
-  return {
-    debug: configs.every((c) => c.debug),
-    show_thought: configs.every((c) => c.show_thought),
-    browser: configs.every((c) => c.browser),
-    review_in: configs.some((c) => c.review_in),
-    review_out: configs.some((c) => c.review_out),
-  };
+// Restore each profile without requiring its project directory to be mounted.
+export function restoreConfig(saved?: Partial<Config>): Config {
+  return Object.fromEntries(
+    (Object.keys(defaults) as (keyof Config)[]).map((k) => [
+      k,
+      saved?.[k] ?? defaults[k],
+    ]),
+  ) as Config;
 }
 export const requiredForWatch = {
   repo: "仓库",

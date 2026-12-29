@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  commonSwitches,
+  restoreConfig,
   defaults,
   missingForWatch,
   decision,
@@ -1408,27 +1408,19 @@ test("合并导出只允许已上线 Agent，分开账号、标记和授权范�
   }
 });
 
-test("共享开关合并旧配置时避免扩大上传范围或关闭已有审查", () => {
-  const a = { ...defaults, debug: true, review_in: false };
-  const b = {
-    ...defaults,
+test("Agent 配置独立恢复，未保存的字段使用默认值", () => {
+  const a = settings({ ...cfg, debug: true, review_in: false, browser: false });
+  const b = settings({
+    ...cfg,
+    tag: "[other]",
     review_out: false,
     show_thought: false,
-    browser: false,
-  };
-  assert.deepEqual(commonSwitches([a, b]), {
-    debug: false,
-    show_thought: false,
-    browser: false,
-    review_in: true,
-    review_out: true,
   });
-  assert.deepEqual(commonSwitches([a]), {
+  const restored = JSON.parse(JSON.stringify([a, b])).map(restoreConfig);
+  assert.deepEqual(restored, [a, b]);
+  assert.deepEqual(restoreConfig(), defaults);
+  assert.deepEqual(restoreConfig({ debug: true }), {
+    ...defaults,
     debug: true,
-    show_thought: true,
-    browser: true,
-    review_in: false,
-    review_out: true,
   });
-  assert.deepEqual(commonSwitches([a, b]), commonSwitches([b, a]));
 });
