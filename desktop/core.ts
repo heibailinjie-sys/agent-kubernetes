@@ -54,7 +54,7 @@ export function missingForWatch(c: Config, hasToken: boolean) {
     .filter((k) => (k === "token" ? !hasToken : !c[k].length))
     .map((k) => requiredForWatch[k]);
 }
-export function settings(input: any): Config {
+export function settings(input: any, remote = false): Config {
   const c: any = { ...defaults };
   for (const key of Object.keys(c)) {
     const x = input[key] ?? c[key];
@@ -84,18 +84,31 @@ export function settings(input: any): Config {
   )
     throw Error("轮询间隔为 5–300 秒，审查超时为 5–600 秒");
   if (
+    !remote &&
     c.project &&
     (!isAbsolute(c.project) ||
       !statSync(c.project, { throwIfNoEntry: false })?.isDirectory())
   )
     throw Error(requiredForWatch.project + "无效，请重新选择");
+  if (
+    remote &&
+    (!c.project.startsWith("/") ||
+      /[\x00-\x1f]/.test(c.project) ||
+      c.project.split("/").includes(".."))
+  )
+    throw Error("请输入容器内绝对项目目录");
   return c;
+}
+export function routed(title: string, tag: string) {
+  return (
+    title.includes(tag) && !title.match(/\[[\w.-]+\]/g)?.some((t) => t !== tag)
+  );
 }
 export function parseIssue(issue: any, c: Config) {
   if (
     issue.pull_request ||
     issue.state !== "open" ||
-    !issue.title.includes(c.tag) ||
+    !routed(issue.title, c.tag) ||
     !c.authors.some((a) => a.toLowerCase() === issue.user.login.toLowerCase())
   )
     throw Error("Issue 已关闭或作者、标记不匹配");
@@ -164,6 +177,7 @@ export type Meta = {
   pipe: string;
   secret: string;
   showThought?: boolean;
+  profile?: string;
 };
 export type Status = ReturnType<typeof identify> & {
   manual: boolean;

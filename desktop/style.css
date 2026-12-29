@@ -241,10 +241,9 @@ header {
 .item,
 .cols {
   display: grid;
-  grid-template-columns: minmax(180px, 2fr) minmax(95px, 0.9fr) minmax(
-      90px,
-      0.8fr
-    ) minmax(100px, 1.3fr) 80px 16px;
+  grid-template-columns:
+    minmax(180px, 2fr) minmax(95px, 0.9fr) minmax(90px, 0.8fr)
+    minmax(100px, 1.3fr) 80px 16px;
   gap: 10px;
   align-items: center;
   text-align: left;
@@ -460,4 +459,39 @@ aside {
 }
 #ready {
   white-space: normal;
+}
+#targets {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 10px 0 16px;
+}
+#targets button {
+  flex-wrap: wrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#targets .chosen {
+  border-color: #526ce3;
+  background: #eff3ff;
+  color: #243eb2;
+}
+.settings select {
+  min-width: 0;
+  flex: 1;
+  border: 1px solid #d6dcea;
+  border-radius: 8px;
+  background: white;
+  color: inherit;
+  font: inherit;
+  padding: 10px;
+}
+#connection {
+  background: #f6f8fc;
+  padding: 14px;
+  border-radius: 10px;
+  align-items: end;
+}
+#testStatus {
+  overflow-wrap: anywhere;
 }

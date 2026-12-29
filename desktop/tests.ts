@@ -1114,3 +1114,268 @@ test("失败后手动重试，设置、监听与多个会话只检测一次", as
     rmSync(dir, { recursive: true, force: true });
   }
 });
+import { endpoint, HostKey, probe, remoteFiles, Remote } from "./remote";
+import { Server as SSHServer } from "ssh2";
+import { generateKeyPairSync } from "node:crypto";
+import { spawn as child } from "node:child_process";
+import { symlinkSync } from "node:fs";
+
+test("多 Agent 分离队列、在线标记，拒绝一单多投", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-multi-"));
+  const c = settings(
+    { ...cfg, tag: "[gpu]", project: "/workspace/remote" },
+    true,
+  );
+  const a = new Bridge(cfg, "", dir, sys),
+    b = new Bridge(c, "", dir, sys);
+  try {
+    assert.notEqual(statusTitle(cfg), statusTitle(c));
+    const both = { ...issue, number: 4, title: "[local] [gpu] duplicate" };
+    const only = { ...issue, number: 5, title: "[gpu] other" };
+    for (const listener of [a, b]) {
+      listener.queue.add([], listener.cfg);
+      listener.queue.add([both, issue, only], listener.cfg);
+      assert.throws(() => parseIssue(both, listener.cfg));
+    }
+    assert.equal(a.queue.next()?.n, 3);
+    assert.equal(b.queue.next()?.n, 5);
+    assert.throws(() => settings({ ...cfg, project: "C:\\temp" }, true));
+  } finally {
+    a.queue.db.close();
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test(
+  "远程关闭只在收到真实进程退出后回帖，响应丢失时重启去重",
+  { skip: process.platform === "win32", timeout: 20000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-ack-"));
+    const a = new Agent(metadata("worker", 3, "ack", dir), () => {});
+    const comments: any[] = [];
+    const mock: typeof fetch = async (u, opt) => {
+      if (opt?.method === "POST") {
+        assert.ok(a.confirmedAt);
+        assert.throws(() => process.kill(a.state.pid, 0), { code: "ESRCH" });
+        comments.push(JSON.parse(String(opt.body)));
+        throw Error("response lost");
+      }
+      assert.equal(opt?.method, "GET");
+      return Response.json(
+        String(u).includes("comments")
+          ? comments
+          : { ...issue, state: "closed" },
+      );
+    };
+    const system = { ...sys, find: () => a };
+    let b = new Bridge(cfg, "", dir, system, mock);
+    try {
+      await a.connect("/bin/sh");
+      b.queue.save(3, { run: "run-a", id: a.meta.id, phase: "active" });
+      await b.execute(3, "v1");
+      assert.equal(comments.length, 1);
+      assert.match(comments[0].body, /CodeAgent 已退出.*\[local\]/);
+      assert.equal(
+        b.queue.db.prepare("SELECT * FROM pending_exit").all().length,
+        1,
+      );
+      b.queue.db.close();
+      b = new Bridge(cfg, "", dir, system, mock);
+      await b.syncExits();
+      assert.equal(comments.length, 1);
+      assert.equal(
+        b.queue.db.prepare("SELECT * FROM pending_exit").all().length,
+        0,
+      );
+    } finally {
+      a.stop();
+      b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  },
+);
+
+test(
+  "SSH 真实握手、指纹锁定、模拟 Docker、远程结果与独立进程退出核验",
+  { skip: process.platform !== "linux", timeout: 35000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-ssh 'dir-"));
+    const key = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    }).privateKey.export({ type: "pkcs1", format: "pem" });
+    let passwords = 0,
+      tty = false;
+    const server = new SSHServer({ hostKeys: [key] }, (conn) => {
+      conn.on("error", () => {});
+      conn
+        .on("authentication", (ctx) => {
+          if (ctx.method === "password") {
+            passwords++;
+            if (ctx.username === "test" && ctx.password === "example-only")
+              return ctx.accept();
+          }
+          ctx.reject(["password"]);
+        })
+        .on("ready", () =>
+          conn.on("session", (accept) => {
+            const session = accept();
+            session.on("pty", (ok) => {
+              tty = true;
+              ok();
+            });
+            session.on("exec", (ok, _, info) => {
+              const ch = ok();
+              const shim = [
+                "docker(){",
+                'test "$1" = exec || exit 21; shift',
+                'if [ "$1" = -it ]; then shift 3; fi',
+                'if [ "$1" = -w ]; then cd "$2" || exit 22; shift 2; fi',
+                'test "$1" = mock || exit 23; shift',
+                'export BASH_ENV="$FIXTURE/env"; exec "$@"',
+                "}",
+              ].join("\n");
+              const p = child("/bin/bash", ["-c", shim + "\n" + info.command], {
+                cwd: dir,
+                env: { ...process.env, FIXTURE: dir },
+              });
+              p.stdout.pipe(ch, { end: false });
+              p.stderr.pipe(ch.stderr, { end: false });
+              ch.on("data", (x: Buffer) => p.stdin.write(x));
+              p.stdin.on("error", () => {});
+              p.once("close", (code) => {
+                ch.exit(code ?? 1);
+                ch.end();
+              });
+              ch.once("close", () => {
+                if (p.exitCode === null && !p.signalCode) p.kill();
+              });
+            });
+          }),
+        );
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as { port: number }).port;
+    const r: Remote = {
+      host: "127.0.0.1",
+      username: "test",
+      password: "example-only",
+      container: "mock",
+      port,
+      fingerprint: "",
+    };
+    const a = new Agent(metadata("worker", 3, "SSH", dir), () => {});
+    try {
+      writeFileSync(join(dir, "env"), 'export PATH="$FIXTURE:$PATH"\n');
+      writeFileSync(
+        join(dir, "codeagent"),
+        '#!/bin/bash\nif [ "$1" = --version ]; then echo 1.2616.02; exit; fi\necho ready-ssh\nexec cat\n',
+        { mode: 0o755 },
+      );
+      assert.throws(() => endpoint({ ...r, container: "bad;command" }));
+      await assert.rejects(probe(r, dir), (e) => {
+        if (!(e instanceof HostKey)) return false;
+        r.fingerprint = e.fingerprint;
+        return true;
+      });
+      assert.equal(passwords, 0);
+      assert.equal(await probe(r, dir), "1.2616.02");
+      const files = remoteFiles(r, dir),
+        folder = await files.create(".codeagent-result-3-ab");
+      writeFileSync(join(folder, "final.md"), "result\r\n");
+      assert.equal(await files.read(folder), "result\n");
+      rmSync(join(folder, "final.md"));
+      symlinkSync(join(dir, "env"), join(folder, "final.md"));
+      await assert.rejects(files.read(folder));
+      await a.connect("codeagent", r);
+      for (let i = 0; i < 25 && !a.history; i++) await sleep(100);
+      assert.ok(tty);
+      assert.match(a.history, /ready-ssh/);
+      a.send({ op: "mode", manual: true });
+      a.send({ op: "key", text: "remote-input\\n" });
+      for (let i = 0; i < 30 && !a.history.includes("remote-input"); i++)
+        await sleep(100);
+      assert.match(a.history, /remote-input/);
+      assert.ok(!JSON.stringify(a.publicInfo()).includes(r.password));
+      a.stop();
+      for (let i = 0; i < 100 && !a.closed; i++) await sleep(100);
+      assert.ok(a.confirmedAt);
+      assert.throws(() => process.kill(a.state.pid, 0), { code: "ESRCH" });
+    } finally {
+      a.stop();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("合并导出只允许已上线 Agent，分开账号、标记和授权范围，不携带主机配置", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-fleet-"));
+  const remote = {
+    host: "192.0.2.12",
+    port: 22,
+    username: "private-user",
+    container: "secret-container",
+    fingerprint: "test-key",
+    password: "hidden-password",
+  };
+  const project = "/srv/private-worktree";
+  const a = new Bridge(cfg, "fake-token", dir, sys);
+  const b = new Bridge(
+    {
+      ...cfg,
+      repo: "team/lab",
+      scope: "Remote KV",
+      tag: "[gpu]",
+      project,
+      poll: 15,
+    },
+    "other-token",
+    dir,
+    { ...sys, files: remoteFiles(remote, project) },
+  );
+  try {
+    for (const [idx, x] of [a, b].entries()) {
+      x.presence.number = 100 + idx;
+      x.presence.owner = "operator" + idx;
+      Object.defineProperty(x.presence, "fresh", { get: () => true });
+      x.listening = true;
+      x.message = "已连接";
+    }
+    const doc = a.exportSkill([a, b]);
+    for (const text of [
+      "[local] · Windows 本机",
+      "[gpu] · Linux 容器",
+      "demo/repo/issues/100",
+      "team/lab/issues/101",
+      "operator0",
+      "operator1",
+      "Remote KV",
+      "每 15 秒",
+      "CodeAgent 已退出",
+      "不要自行换机",
+    ])
+      assert.ok(doc.includes(text), text);
+    for (const v of [
+      project,
+      remote.host,
+      remote.username,
+      remote.fingerprint,
+      remote.password,
+      remote.container,
+      "fake-token",
+      "other-token",
+    ])
+      assert.ok(!doc.includes(v));
+    assert.equal(doc.match(/## CodeAgent v1/g)?.length, 1);
+    b.listening = false;
+    assert.throws(() => a.exportSkill([a, b]));
+    assert.ok(!a.exportSkill().includes("[gpu]"));
+  } finally {
+    a.queue.db.close();
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
+});

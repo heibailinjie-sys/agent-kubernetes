@@ -1,3 +1,12 @@
+import {
+  endpoint,
+  Endpoint,
+  sameLogin,
+  remoteFiles,
+  probe,
+  HostKey,
+} from "./remote";
+import { uid } from "./core";
 import { installation } from "./codeagent";
 import {
   app,
@@ -26,10 +35,18 @@ import { Agent, metadata } from "./agents";
 const windows = new Map<string, BrowserWindow>();
 const agents = new Map<string, Agent>();
 const logs: string[] = [];
+type Profile = {
+  id: string;
+  config: Config;
+  secret: string;
+  remote?: Endpoint;
+  password: string;
+  bridge?: Bridge;
+  starting?: boolean;
+};
 let db: DatabaseSync,
-  c: Config = { ...defaults },
-  token = "",
-  bridge: Bridge | undefined;
+  profiles: Profile[] = [];
+let selected = "default";
 let exiting = false,
   quitReady = false;
 const home = join(homedir(), ".codeagent-bridge");
@@ -106,7 +123,10 @@ function open(key: string) {
   w.once("ready-to-show", () => w.show());
   w.on("close", (e) => {
     if (!main || exiting) return;
-    if (bridge?.listening || [...agents.values()].some((a) => !a.closed)) {
+    if (
+      profiles.some((p) => p.bridge?.listening) ||
+      [...agents.values()].some((a) => !a.closed)
+    ) {
       const choice = dialog.showMessageBoxSync(w, {
         type: "question",
         message: "退出 Agent Kubernetes？",
@@ -132,7 +152,7 @@ function attach(meta: Meta) {
     const w = windows.get(meta.id);
     if (w && !w.isDestroyed()) w.webContents.send("frame", m);
     if (m.exit && !exiting) {
-      log(meta.title + " 已退出");
+      log(meta.title + (m.unconfirmed ? " 连接断开，退出未确认" : " 已退出"));
       remember();
       setTimeout(() => {
         if (!windows.has(meta.id)) agents.delete(meta.id);
@@ -143,45 +163,147 @@ function attach(meta: Meta) {
   return a;
 }
 const checkCodeAgent = installation();
-const sys: System = {
-  encrypt,
-  decrypt,
-  log,
-  find: (id) => agents.get(id),
-  start: async (role: Role, issue, title, cwd) => {
-    const { entry } = await checkCodeAgent();
-    const label = issue ? "#" + issue + " · " + title : title;
-    const a = attach({
-      ...metadata(role, issue, label, cwd),
-      showThought: c.show_thought,
-    });
-    log("启动 " + label);
-    try {
-      await a.connect(entry);
-      remember();
-      if (role === "manual" || (role === "worker" && c.browser))
-        open(a.meta.id);
-      return a;
-    } catch (e) {
-      a.stop();
-      agents.delete(a.meta.id);
-      log("启动失败 " + String(e));
-      throw e;
-    }
-  },
-};
-async function listen() {
-  await checkCodeAgent();
-  if (exiting) return;
-  if (bridge?.listening) return;
-  c = settings(c);
-  const missing = missingForWatch(c, !!token);
-  if (missing.length) throw Error("已保存的设置缺少 " + missing.join("、"));
-  bridge = new Bridge(c, token, home, sys, (url, init) =>
-    net.fetch(String(url), init),
+function system(p: Profile): System {
+  const c = p.config;
+  const remote = p.remote
+    ? { ...p.remote, password: decrypt(p.password) }
+    : undefined;
+  const logFor = (msg: string) => log((c.tag || "本机") + " " + msg);
+  return {
+    encrypt,
+    decrypt,
+    log: logFor,
+    files: remote ? remoteFiles(remote, c.project) : undefined,
+    find: (id) => {
+      const a = agents.get(id);
+      return (a?.meta.profile || "default") === p.id ? a : undefined;
+    },
+    start: async (role: Role, issue, title, cwd) => {
+      const entry = remote ? "codeagent" : (await checkCodeAgent()).entry;
+      const label =
+        (c.tag ? c.tag + " " : "") +
+        (issue ? "#" + issue + " · " + title : title);
+      const a = attach({
+        ...metadata(role, issue, label, cwd),
+        profile: p.id,
+        showThought: c.show_thought,
+      });
+      logFor("启动 " + label);
+      try {
+        await a.connect(entry, remote);
+        remember();
+        if (role === "manual" || (role === "worker" && c.browser))
+          open(a.meta.id);
+        return a;
+      } catch (e) {
+        a.stop();
+        agents.delete(a.meta.id);
+        logFor("启动失败 " + String(e));
+        throw e;
+      }
+    },
+  };
+}
+async function listen(p: Profile) {
+  if (p.starting || p.bridge?.listening) return;
+  p.starting = true;
+  try {
+    const c = settings(p.config, !!p.remote);
+    const missing = missingForWatch(c, !!p.secret);
+    if (missing.length) throw Error("已保存的设置缺少 " + missing.join("、"));
+    const sys = system(p);
+    if (!sys.files) await checkCodeAgent();
+    if (exiting) return;
+    const b = new Bridge(c, decrypt(p.secret), home, sys, (url, init) =>
+      net.fetch(String(url), init),
+    );
+    p.bridge = b;
+    b.start();
+    sys.log("开始监听 " + c.repo);
+  } finally {
+    p.starting = false;
+  }
+}
+function assertEditable(p: Profile) {
+  if (
+    p.starting ||
+    p.bridge?.listening ||
+    [...agents.values()].some(
+      (a) => !a.closed && (a.meta.profile || "default") === p.id,
+    )
+  )
+    throw Error("请先暂停该 Agent 接单并结束其会话");
+}
+function persist(next: Profile[]) {
+  put(
+    "settings",
+    JSON.stringify({
+      profiles: next.map(({ bridge, starting, ...saved }) => saved),
+    }),
   );
-  bridge.start();
-  log("开始监听 " + c.repo);
+  profiles = next;
+}
+function summary(p: Profile) {
+  const c = p.config,
+    bridge = p.bridge;
+  return {
+    id: p.id,
+    kind: p.remote ? "Linux 容器" : "Windows 本机",
+    canExport: !!bridge?.canExport,
+    onlineIssue: bridge?.presence.number,
+    debug: c.debug,
+    reviewIn: c.review_in,
+    reviewOut: c.review_out,
+    missing: missingForWatch(c, !!p.secret),
+    repo: c.repo,
+    project: c.project,
+    tag: c.tag,
+    active: bridge?.active,
+    watch: !!bridge?.listening,
+    message: p.starting
+      ? "检测中"
+      : bridge?.listening
+        ? bridge.stopping
+          ? "等待当前任务结束"
+          : bridge.message
+        : "未监听",
+  };
+}
+function getProfile(id: string) {
+  const p = profiles.find((p) => p.id === id);
+  if (!p) throw Error("请选择已保存的 Agent");
+  return p;
+}
+async function testRemote(w: BrowserWindow, arg: any, old?: Profile) {
+  const r = endpoint(arg.remote);
+  const password =
+    arg.password ||
+    (sameLogin(old?.remote, r) && old?.password ? decrypt(old.password) : "");
+  if (!password) throw Error("请填写 SSH 密码，修改主机或用户后需重新输入");
+  const project = settings({ project: arg.project }, true).project;
+  const test = () => probe({ ...r, password }, project);
+  try {
+    return { version: await test(), fingerprint: r.fingerprint };
+  } catch (e) {
+    if (!(e instanceof HostKey) || r.fingerprint) throw e;
+    const choice = await dialog.showMessageBox(w, {
+      type: "warning",
+      buttons: ["取消", "指纹一致，继续"],
+      defaultId: 0,
+      cancelId: 0,
+      message: "请向管理员核对 SSH 主机指纹",
+      detail:
+        r.host +
+        ":" +
+        r.port +
+        "\n" +
+        e.fingerprint +
+        "\n核对一致后才会发送密码。保存设置后固定该指纹。",
+    });
+    if (!choice.response) throw Error("已取消连接");
+    r.fingerprint = e.fingerprint;
+    return { version: await test(), fingerprint: r.fingerprint };
+  }
 }
 function setup() {
   ipcMain.handle("request", async (event, op: string, arg: any) => {
@@ -192,58 +314,67 @@ function setup() {
       throw Error("窗口不可用");
     const w = windows.get(key)!;
     if (key === "home") {
+      if (op === "list")
+        return {
+          profiles: profiles.map(summary),
+          agents: [...agents.values()]
+            .filter((a) => !a.closed)
+            .map((a) => a.publicInfo()),
+          logs,
+        };
+      if (op === "open") {
+        if (arg === "settings" || agents.has(arg)) open(arg);
+        return;
+      }
+      const p = getProfile(arg);
+      selected = p.id;
+      const bridge = p.bridge;
       switch (op) {
+        case "configure":
+          open("settings");
+          return;
+        case "allSkills":
         case "skill": {
-          const current = bridge;
-          if (!current?.canExport) throw Error("请等待监听成功");
+          const group =
+            op === "allSkills"
+              ? profiles.filter((x) => x.bridge?.canExport)
+              : [p];
+          const current = group.map((x) => x.bridge!);
+          if (!group.length || current.some((b) => !b?.canExport))
+            throw Error("请等待监听成功");
           const result = await dialog.showSaveDialog(w, {
             defaultPath: "SKILL.md",
             filters: [{ name: "Markdown", extensions: ["md"] }],
           });
           if (!result.filePath) return false;
-          if (bridge !== current || !current.canExport)
+          if (
+            group.some(
+              (x, i) => x.bridge !== current[i] || !current[i].canExport,
+            )
+          )
             throw Error("监听已变化，请重新导出");
-          writeFileSync(result.filePath, current.exportSkill(), "utf8");
+          const doc = current[0].exportSkill(current);
+          if (
+            group.some((x) => x.password && doc.includes(decrypt(x.password)))
+          )
+            throw Error("授权范围包含与 SSH 密码相同的文本，请核对设置");
+          writeFileSync(result.filePath, doc, "utf8");
           log("已导出协作 Skill");
           return true;
         }
-        case "list":
-          return {
-            canExport: !!bridge?.canExport,
-            onlineIssue: bridge?.presence.number,
-            debug: c.debug,
-            reviewIn: c.review_in,
-            reviewOut: c.review_out,
-            missing: missingForWatch(c, !!token),
-            agents: [...agents.values()]
-              .filter((a) => !a.closed)
-              .map((a) => a.publicInfo()),
-            repo: c.repo,
-            project: c.project,
-            tag: c.tag,
-            logs,
-            active: bridge?.active,
-            watch: !!bridge?.listening,
-            message:
-              bridge?.stopping && bridge.listening
-                ? "等待当前任务结束"
-                : bridge?.listening
-                  ? bridge.message
-                  : "未监听",
-          };
-        case "open":
-          if (arg === "settings" || agents.has(arg)) open(arg);
+        case "start":
+          await listen(p);
           return;
         case "listen":
           if (bridge?.listening) {
             bridge.stop();
             log("暂停接单，已开始的任务继续执行");
-          } else await listen();
+          } else await listen(p);
           return;
         case "new":
-          if (!c.project)
+          if (!p.config.project)
             throw Error("请先在设置中选择项目目录（CodeAgent 启动目录）");
-          await sys.start("manual", 0, "手动会话", c.project);
+          await system(p).start("manual", 0, "手动会话", p.config.project);
           return;
       }
     }
@@ -255,16 +386,33 @@ function setup() {
           } catch (e) {
             return { error: (e as Error).message };
           }
-        case "read":
+        case "test":
+          return testRemote(w, arg, arg.id ? getProfile(arg.id) : undefined);
+        case "remove": {
+          const p = getProfile(arg);
+          assertEditable(p);
+          if (profiles.length === 1)
+            throw Error("请保留一个 Agent，也可以直接修改其类型");
+          persist(profiles.filter((x) => x !== p));
+          selected = profiles[0].id;
+          return;
+        }
+        case "read": {
+          const p = getProfile(arg || selected);
           return {
-            ...c,
-            hasToken: !!token,
+            ...p.config,
+            id: p.id,
+            profiles: profiles.map(summary),
+            remote: p.remote,
+            hasPassword: !!p.password,
+            hasToken: !!p.secret,
             requiredForWatch,
             rules: {
               prompt_in: defaults.prompt_in,
               prompt_out: defaults.prompt_out,
             },
           };
+        }
         case "browse": {
           const r = await dialog.showOpenDialog(w, {
             properties: ["openDirectory"],
@@ -290,24 +438,55 @@ function setup() {
           );
         }
         case "save": {
-          if (bridge?.listening)
-            throw Error("请先在主窗口暂停接单并等待当前任务完成");
-          const next = settings(arg);
+          const old = arg.id ? getProfile(arg.id) : undefined;
+          if (old) assertEditable(old);
+          const next = settings(arg, !!arg.remote);
+          const remote = arg.remote ? endpoint(arg.remote) : undefined;
+          if (
+            profiles.some(
+              (x) =>
+                x !== old &&
+                next.tag &&
+                x.config.tag.toLowerCase() === next.tag.toLowerCase(),
+            )
+          )
+            throw Error("每个 Agent 必须使用不同的标题标记");
           if (arg.clear && arg.token?.trim())
             throw Error("请取消清除选项后再更新 Token");
-          const nextToken = arg.clear ? "" : arg.token?.trim() || token;
-          const missing = missingForWatch(next, !!nextToken);
+          const secret = arg.clear
+            ? ""
+            : arg.token?.trim()
+              ? encrypt(arg.token.trim())
+              : old?.secret ||
+                (arg.copyFrom ? getProfile(arg.copyFrom).secret : "");
+          const missing = missingForWatch(next, !!secret);
           if (next.auto && missing.length)
             throw Error("自动监听还缺少 " + missing.join("、"));
-          const secret = nextToken ? encrypt(nextToken) : "";
-          put("settings", JSON.stringify({ config: next, secret }));
-          c = next;
-          token = nextToken;
-          log(
-            missing.length
-              ? "设置已保存，监听还缺少 " + missing.join("、")
-              : "设置已保存，监听配置已填齐",
+          let password = "";
+          if (remote) {
+            if (!remote.fingerprint)
+              throw Error("请先测试连接并确认 SSH 主机指纹");
+            password = arg.password
+              ? encrypt(arg.password)
+              : sameLogin(old?.remote, remote)
+                ? old!.password
+                : "";
+            if (!password) throw Error("请填写 SSH 密码");
+          }
+          const updated: Profile = {
+            id: old?.id || uid(),
+            config: next,
+            secret,
+            password,
+            remote,
+          };
+          persist(
+            old
+              ? profiles.map((x) => (x === old ? updated : x))
+              : [...profiles, updated],
           );
+          selected = updated.id;
+          log((next.tag || "Agent") + " 设置已保存");
           setTimeout(() => w.close(), 100);
           return true;
         }
@@ -328,11 +507,13 @@ function setup() {
       if (a.closed) return;
       if (a.meta.role === "manual") a.stop();
       else {
+        const bridge = getProfile(a.meta.profile || "default").bridge;
         if (!bridge) throw Error("未找到任务监听器");
         bridge.manualStop(a);
         for (const other of agents.values()) {
           if (
             other !== a &&
+            other.meta.profile === a.meta.profile &&
             !other.closed &&
             other.meta.role !== "manual" &&
             other.meta.issue === a.meta.issue
@@ -361,21 +542,28 @@ async function init() {
     "PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
   );
   const raw = get("settings");
-  if (raw) {
-    const saved = JSON.parse(raw);
-    c = Object.fromEntries(
+  const saved = raw ? JSON.parse(raw) : {};
+  profiles = (
+    saved.profiles || [
+      {
+        id: "default",
+        config: saved.config,
+        secret: saved.secret || "",
+        password: "",
+      },
+    ]
+  ).map((p: Profile) => ({
+    ...p,
+    config: Object.fromEntries(
       Object.keys(defaults).map((k) => [
         k,
-        saved.config?.[k] ?? defaults[k as keyof Config],
+        p.config?.[k as keyof Config] ?? defaults[k as keyof Config],
       ]),
-    ) as Config;
-    try {
-      if (saved.secret) token = decrypt(saved.secret);
-    } catch {
-      log("凭据解密失败，请重新设置 Token");
-    }
-  }
-  void checkCodeAgent().catch((e) => log(e.message));
+    ),
+  }));
+  selected = profiles[0].id;
+  if (profiles.some((p) => !p.remote))
+    void checkCodeAgent().catch((e) => log(e.message));
   setup();
   const live = get("live");
   if (live)
@@ -402,12 +590,15 @@ async function init() {
     for (const a of agents.values())
       if (!a.closed && a.socket?.writable) a.send({ op: "ping" });
   }, 2500);
-  if (c.auto || [...agents.values()].some((a) => a.meta.role === "worker"))
-    try {
-      await listen();
-    } catch (e) {
-      log(String(e));
-    }
+  for (const p of profiles)
+    if (
+      p.config.auto ||
+      [...agents.values()].some(
+        (a) =>
+          a.meta.role === "worker" && (a.meta.profile || "default") === p.id,
+      )
+    )
+      void listen(p).catch((e) => log(p.config.tag + " " + String(e)));
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
@@ -418,10 +609,11 @@ else {
     if (quitReady) return;
     exiting = true;
     for (const a of agents.values()) if (a.meta.role === "review") a.stop();
-    if (!bridge?.listening) return;
+    const running = profiles.filter((p) => p.bridge?.listening);
+    if (!running.length) return;
     event.preventDefault();
     void Promise.race([
-      bridge.shutdown(),
+      Promise.all(running.map((p) => p.bridge!.shutdown())),
       new Promise((resolve) => setTimeout(resolve, 10000)),
     ]).finally(() => {
       quitReady = true;

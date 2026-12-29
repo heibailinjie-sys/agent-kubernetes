@@ -22,8 +22,10 @@ import {
   hash,
   sleep,
   parseIssue,
+  routed,
 } from "./core";
 export type System = {
+  files?: ReturnType<typeof import("./remote").remoteFiles>;
   start: (
     role: Role,
     issue: number,
@@ -88,6 +90,7 @@ export class Queue {
     this.db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY,n INTEGER);
  CREATE TABLE IF NOT EXISTS jobs(n INTEGER PRIMARY KEY, stamp TEXT, status TEXT);
+ CREATE TABLE IF NOT EXISTS pending_exit(n INTEGER PRIMARY KEY,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS pending_stop(n INTEGER PRIMARY KEY,run TEXT NOT NULL,worker TEXT);
  CREATE TABLE IF NOT EXISTS desktop_cp(n INTEGER PRIMARY KEY,value TEXT NOT NULL);
  UPDATE jobs SET status='queued' WHERE status='desktop';
@@ -123,7 +126,7 @@ export class Queue {
           r.number <= old ||
           r.pull_request ||
           r.state !== "open" ||
-          !r.title.includes(c.tag) ||
+          !routed(r.title, c.tag) ||
           !c.authors.some((a) => a.toLowerCase() === r.user.login.toLowerCase())
         )
           continue;
@@ -192,10 +195,17 @@ export class Bridge {
   get canExport() {
     return this.connected;
   }
-  exportSkill() {
-    if (!this.canExport) throw Error("监听尚未就绪");
-    const result = skillText(this.cfg, this.presence);
-    if (this.token.length >= 8 && result.includes(this.token))
+  exportSkill(group: Bridge[] = [this]) {
+    if (!group.length || group.some((b) => !b.canExport))
+      throw Error("监听尚未就绪");
+    const result = skillText(
+      group.map((b) => ({
+        cfg: b.cfg,
+        presence: b.presence,
+        remote: !!b.sys.files,
+      })),
+    );
+    if (group.some((b) => b.token.length >= 8 && result.includes(b.token)))
       throw Error("请先移除配置中的凭据");
     return result;
   }
@@ -273,6 +283,7 @@ export class Bridge {
       throw new RemoteError("GitHub 响应不完整");
     }
   }
+  private healthAt = 0;
   async poll() {
     const n = this.queue.cursor(),
       rows: any[] = [];
@@ -298,6 +309,10 @@ export class Bridge {
     this.queue.add(rows, this.cfg);
     if (this.stopping || this.exit) return;
     const first = !this.presence.number;
+    if (this.sys.files && Date.now() >= this.healthAt) {
+      await this.sys.files.health();
+      this.healthAt = Date.now() + 600000;
+    }
     await this.presence.online();
     if (first) this.sys.log("在线 Issue #" + this.presence.number);
     this.message = "已连接";
@@ -404,10 +419,54 @@ export class Bridge {
       }
     }
   }
+  private nextReceipt = 0;
+  private receiptSync?: Promise<void>;
+  async syncExits() {
+    if (this.receiptSync) return this.receiptSync;
+    this.receiptSync = this.flushExits().finally(() => {
+      this.receiptSync = undefined;
+    });
+    return this.receiptSync;
+  }
+  private async flushExits() {
+    this.nextReceipt = Date.now() + this.cfg.poll * 1000;
+    const db = this.queue.db;
+    for (const row of db.prepare("SELECT n,body FROM pending_exit").all()) {
+      const n = Number(row.n),
+        body = String(row.body),
+        path = "/" + n;
+      try {
+        const issue = await this.api(path);
+        if (issue.state !== "closed" || issue.pull_request) continue;
+        let posted = false;
+        for (let p = 1; !posted; p++) {
+          const page = await this.api(
+            path + "/comments?per_page=100&page=" + p,
+          );
+          posted = page.some(
+            (m: any) =>
+              m.body?.replace(/\r\n/g, "\n") === body &&
+              (!this.presence.owner || m.user?.login === this.presence.owner),
+          );
+          if (page.length < 100) break;
+        }
+        if (!posted) {
+          const sent = await this.api(path + "/comments", "POST", { body });
+          if (sent.body?.replace(/\r\n/g, "\n") !== body)
+            throw Error("退出回执写入未确认");
+        }
+        db.prepare("DELETE FROM pending_exit WHERE n=?").run(n);
+        this.sys.log("#" + n + " 已同步退出回执");
+      } catch {
+        this.sys.log("#" + n + " 退出回执待重试");
+      }
+    }
+  }
   private async run() {
     let job: Promise<void> | undefined;
     while (!this.exit) {
       await this.syncStops();
+      if (Date.now() >= this.nextReceipt) await this.syncExits();
       if (this.stopping && !job) break;
       if (!this.stopping && Date.now() >= this.nextTime) {
         try {
@@ -434,6 +493,7 @@ export class Bridge {
       await sleep(450);
     }
   }
+  private closingReview?: Agent;
   async review(
     n: number,
     dir: "in" | "out",
@@ -454,8 +514,8 @@ export class Bridge {
       return dir === "out" ? scrub(text) : text;
     }
     const nonce = uid().slice(0, 10),
-      folder = join(this.queue.dir, "review");
-    mkdirSync(folder, { recursive: true });
+      folder = this.sys.files ? "/tmp" : join(this.queue.dir, "review");
+    if (!this.sys.files) mkdirSync(folder, { recursive: true });
     const rule =
       dir === "in"
         ? "入站，仅 PASS 或 DENY。判定规则 " +
@@ -489,7 +549,10 @@ export class Bridge {
       dir === "in" ? "入站审查" : "回帖审查",
       folder,
     );
-    const cancel = () => a.stop();
+    const cancel = () => {
+      if (signal.reason instanceof Closed) this.closingReview = a;
+      a.stop();
+    };
     signal.addEventListener("abort", cancel, { once: true });
     try {
       timer.throwIfAborted();
@@ -504,7 +567,7 @@ export class Bridge {
       }
     } finally {
       signal.removeEventListener("abort", cancel);
-      a.stop();
+      cancel();
     }
   }
   private async debugAttachment(
@@ -540,6 +603,16 @@ export class Bridge {
       c = this.cfg,
       sys = this.sys,
       cp = q.load(n);
+    const createFolder = async (suffix = "") => {
+      const name =
+        ".codeagent-result-" + n + "-" + cp.run!.slice(0, 12) + suffix;
+      if (sys.files) return sys.files.create(name);
+      const folder = join(realpathSync(c.project), name);
+      mkdirSync(folder);
+      return folder;
+    };
+    const readResult = async () =>
+      sys.files ? sys.files.read(cp.folder!) : read(cp.folder!, "final.md");
     const save = (fields: Check) => {
       signal.throwIfAborted();
       q.save(n, Object.assign(cp, fields));
@@ -547,6 +620,7 @@ export class Bridge {
     const controller = new AbortController(),
       signal = controller.signal;
     const task = { n, controller, closing: false };
+    this.closingReview = undefined;
     this.current = task;
     const path = "/" + n;
     const log = (s: string) => sys.log("#" + n + " " + s);
@@ -580,6 +654,7 @@ export class Bridge {
           issue.body,
           issue.user.login,
           c.project,
+          ...(sys.files ? [sys.files.identity] : []),
           c.scope,
         ]),
       );
@@ -681,11 +756,7 @@ export class Bridge {
         }
         if (!cp.refused && !cp.blocked) {
           await verify();
-          const folder = join(
-            realpathSync(c.project),
-            ".codeagent-result-" + n + "-" + cp.run!.slice(0, 12),
-          );
-          mkdirSync(folder);
+          const folder = await createFolder();
           signal.throwIfAborted();
           worker = await sys.start("worker", n, title, c.project);
           await verify();
@@ -776,16 +847,7 @@ export class Bridge {
             ack("评论或控制状态已变化，未提交纠偏。");
             return;
           }
-          const folder = join(
-            realpathSync(c.project),
-            ".codeagent-result-" +
-              n +
-              "-" +
-              cp.run!.slice(0, 12) +
-              "-" +
-              cmd.id,
-          );
-          mkdirSync(folder);
+          const folder = await createFolder("-" + cmd.id);
           const text =
             "继续原任务，仅在原授权范围内按纠偏要求执行。不得访问凭据或无关文件，不直接发帖。将完整最终回答重新写到新输出目录的 final.md，不提交此文件。新输出目录 " +
             JSON.stringify(folder) +
@@ -860,7 +922,7 @@ export class Bridge {
             finish = finish || Date.now();
             if (Date.now() - finish < 1000) continue;
             if (report) await report;
-            const result = read(cp.folder!, "final.md");
+            const result = await readResult();
             if (!result.trim()) throw Error("未生成完整 final.md，未回帖");
             save({ phase: "ready", digest: hash(result) });
             break;
@@ -913,7 +975,7 @@ export class Bridge {
       }
       await flushNotice();
       if (cp.phase === "ready") {
-        const result = read(cp.folder!, "final.md");
+        const result = await readResult();
         if (hash(result) !== cp.digest) throw Error("结果发生变化，停止发送");
         const parts = pieces(scrub(result)),
           messages: string[] = [];
@@ -996,8 +1058,32 @@ export class Bridge {
       }
       const e = signal.reason || cause;
       if (e instanceof Closed) {
-        q.mark(n, "cancelled");
         log("远端已关闭，结束会话");
+        const actor = worker || this.closingReview;
+        if (actor) {
+          actor.stop();
+          for (let i = 0; i < 700 && !actor.closed && !this.exit; i++)
+            await sleep(100);
+          if (actor.confirmedAt) {
+            const body =
+              "**CodeAgent 已退出** · " +
+              c.tag +
+              " · " +
+              (sys.files ? "Linux 容器" : "本机") +
+              (worker
+                ? " · 已确认执行进程退出 · "
+                : " · 已确认审查进程退出，未启动执行会话 · ") +
+              actor.confirmedAt +
+              "\n\n<!-- codeagent:" +
+              (cp.run || actor.meta.id) +
+              ":exit -->";
+            q.db
+              .prepare("INSERT OR IGNORE INTO pending_exit VALUES(?,?)")
+              .run(n, body);
+          } else log("未能确认进程退出，不发送成功回执");
+        }
+        q.mark(n, "cancelled");
+        if (actor?.confirmedAt) await this.syncExits();
       } else if (e instanceof RemoteError) {
         q.mark(n, "queued");
         log(e.message + "，稍后恢复");

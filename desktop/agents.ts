@@ -1,3 +1,4 @@
+import type { Remote } from "./remote";
 import { createConnection, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
@@ -43,6 +44,7 @@ export class Agent {
   }
   error = "";
   closed = false;
+  confirmedAt?: string;
   state: Status & { ready?: boolean };
   constructor(
     public meta: Meta,
@@ -67,7 +69,7 @@ export class Agent {
       error: this.error,
     };
   }
-  async connect(entry?: string) {
+  async connect(entry?: string, remote?: Remote) {
     let failure = "";
     if (entry !== undefined) {
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
@@ -78,7 +80,7 @@ export class Agent {
         stdio: ["pipe", "ignore", "pipe"],
       });
       child.stdin!.on("error", () => {});
-      child.stdin!.end(JSON.stringify({ ...this.meta, entry }));
+      child.stdin!.end(JSON.stringify({ ...this.meta, entry, remote }));
       child.stderr!.on(
         "data",
         (data) => (failure += String(data).slice(0, 400)),
@@ -87,7 +89,8 @@ export class Agent {
       child.unref();
       (child.stderr as any).unref?.();
     }
-    const until = Date.now() + (entry === undefined ? 1800 : 10000);
+    const until =
+      Date.now() + (entry === undefined ? 1800 : remote ? 30000 : 10000);
     while (Date.now() < until) {
       const s =
         process.platform === "win32"
@@ -106,7 +109,7 @@ export class Agent {
       s.on("close", () => {
         if (!this.closed) {
           this.closed = true;
-          this.notify({ exit: true });
+          this.notify({ exit: true, unconfirmed: true });
         }
       });
       s.on("error", () => s.destroy());
@@ -121,7 +124,12 @@ export class Agent {
           if (m.screen) this.screen = m.screen;
           if (m.data) this.history = (this.history + m.data).slice(-2000000);
           if (m.error) this.error = m.error;
-          if (m.exit) this.closed = true;
+          if (m.exit) {
+            this.closed = true;
+            if (m.confirmed === true)
+              this.confirmedAt = new Date().toISOString();
+            else m.unconfirmed = true;
+          }
           this.notify(m.status ? { status: this.publicInfo() } : m);
         } catch {
           s.destroy();

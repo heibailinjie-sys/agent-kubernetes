@@ -1,3 +1,5 @@
+import { remoteTerminal, Remote } from "./remote";
+import { sleep } from "./core";
 // Dedicated per-terminal child. No renderer, GitHub token or network listener.
 import { Terminal } from "@xterm/headless";
 import { createServer, Socket } from "node:net";
@@ -9,23 +11,25 @@ import { identify, Meta, toolHeader, Activity } from "./core";
 async function start() {
   let boot = "";
   for await (const data of process.stdin) boot += data;
-  const meta: Meta & { entry: string } = JSON.parse(boot);
+  const meta: Meta & { entry: string; remote?: Remote } = JSON.parse(boot);
   const term = new Terminal({
     allowProposedApi: true,
     cols: 142,
     rows: 42,
     scrollback: 0,
   });
-  const cmd = await command(meta.entry);
+  const cmd = meta.remote ? undefined : await command(meta.entry);
   const env = { ...agentEnv(), TERM: "xterm-256color" };
-  const p = spawn(cmd.file, cmd.args, {
-    cwd: meta.cwd,
-    env,
-    name: "xterm-256color",
-    cols: 142,
-    rows: 42,
-    useConpty: true,
-  });
+  const p = meta.remote
+    ? await remoteTerminal(meta.remote, meta.cwd, meta.id)
+    : spawn(cmd!.file, cmd!.args, {
+        cwd: meta.cwd,
+        env,
+        name: "xterm-256color",
+        cols: 142,
+        rows: 42,
+        useConpty: true,
+      });
   let conn: Socket | undefined,
     history = "",
     manual = meta.role === "manual",
@@ -132,14 +136,40 @@ async function start() {
     clearTimeout(secondEsc);
     try {
       p.kill();
-    } finally {
-      setTimeout(() => process.exit(), 1100);
+    } catch {
+      send({ error: "停止进程失败，尚未确认退出" });
     }
+    if (!meta.remote) void verifyLocal();
   }
-  p.onExit(() => {
-    clearTimeout(secondEsc);
-    send({ exit: true });
-    setTimeout(() => process.exit(), 100);
+  let finished = false;
+  function finish(confirmed: boolean) {
+    if (finished) return;
+    finished = true;
+    send({ exit: true, confirmed });
+    setTimeout(() => process.exit(), 150);
+  }
+  let verifying = false;
+  async function verifyLocal() {
+    if (verifying) return;
+    verifying = true;
+    for (let i = 0; i < 100; i++) {
+      try {
+        process.kill(p.pid, 0);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ESRCH") {
+          finish(true);
+          return;
+        }
+      }
+      await sleep(80);
+    }
+    send({ error: "未能确认 CodeAgent 进程退出" });
+    verifying = false;
+    stopping = false;
+  }
+  p.onExit((result: unknown) => {
+    if (meta.remote) finish(result === true);
+    else void verifyLocal();
   });
   p.onData((data) => {
     history = (history + data).slice(-2000000);
