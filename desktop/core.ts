@@ -149,6 +149,42 @@ export function parseIssue(issue: any, c: Config) {
     throw Error("Issue 正文格式错误或过长");
   return m[1].trim();
 }
+// Only the complete startup warning is eligible. Never accept the persistent option.
+export function bypassPrompt(lines: string[]) {
+  const rows = lines.map((l) => l.trim()).filter(Boolean);
+  if (
+    !/^WARNING: CodeAgent running in Bypass Permissions mode(?:\s+✕)?$/.test(
+      rows[0] || "",
+    )
+  )
+    return;
+  const options = rows.slice(-5);
+  if (
+    !/^3\. Yes, and don't ask again$/.test(options[2]) ||
+    !/^─{10,}$/.test(options[3]) ||
+    !/^Select option ↑\s*↓ \| Confirm enter \| No, exit esc$/i.test(options[4])
+  )
+    return;
+  const notice =
+    "In Bypass Permissions mode, CodeAgent will not ask for your approval before running potentially dangerous commands. " +
+    "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged. " +
+    "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode. " +
+    "If you are unsure, ask the ops team for help.";
+  if (
+    rows.slice(1, -5).join("").replace(/\s/g, "") !== notice.replace(/\s/g, "")
+  )
+    return;
+  if (
+    /^[>❯]\s+1\. No, exit$/.test(options[0]) &&
+    options[1] === "2. Yes, I accept"
+  )
+    return "down";
+  if (
+    options[0] === "1. No, exit" &&
+    /^[>❯]\s+2\. Yes, I accept$/.test(options[1])
+  )
+    return "accept";
+}
 // Only the launch screen of the configured Linux project is eligible.
 export function workspaceTrustPrompt(lines: string[], cwd: string) {
   if (!posix.isAbsolute(cwd)) return false;

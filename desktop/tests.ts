@@ -8,6 +8,7 @@ import {
   restoreConfig,
   profileTemplate,
   workspaceTrustPrompt,
+  bypassPrompt,
   defaults,
   missingForWatch,
   decision,
@@ -1399,6 +1400,38 @@ test(
   },
 );
 
+function bypassScreen(selection: number) {
+  return [
+    "  WARNING: CodeAgent running in Bypass Permissions mode                     ✕",
+    "",
+    "In Bypass Permissions mode, CodeAgent will not ask for your approval before running potentially dangerous commands.",
+    "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged.",
+    "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.",
+    "If you are unsure, ask the ops team for help.",
+    ...["1. No, exit", "2. Yes, I accept", "3. Yes, and don't ask again"].map(
+      (v, i) => (selection === i + 1 ? "> " : "  ") + v,
+    ),
+    "─".repeat(120),
+    "Select option ↑↓ | Confirm enter | No, exit esc",
+  ];
+}
+test("Bypass 启动警告仅确认本次，拒绝残缺、额外风险和永久选项", () => {
+  assert.equal(bypassPrompt(bypassScreen(1)), "down");
+  assert.equal(bypassPrompt(bypassScreen(2)), "accept");
+  assert.equal(bypassPrompt(bypassScreen(3)), undefined);
+  assert.equal(bypassPrompt(bypassScreen(0)), undefined);
+  assert.equal(bypassPrompt(bypassScreen(2).slice(0, -1)), undefined);
+  assert.equal(
+    bypassPrompt(["Do you want to proceed?", ...bypassScreen(2)]),
+    undefined,
+  );
+  assert.equal(
+    bypassPrompt(
+      bypassScreen(2).map((l) => l.replace("ops team", "another team")),
+    ),
+    undefined,
+  );
+});
 function trustScreen(cwd: string) {
   return [
     "Accessing workspace:",
@@ -1616,6 +1649,19 @@ printf '\\033[0m'
 IFS= read -r -n 1 key
 [[ "$key" == $'\\r' ]] || exit 3
 printf '\\033[2J\\033[H'
+cat <<'WARNING'
+${bypassScreen(1).join("\r\n")}
+WARNING
+IFS= read -r -N 3 key
+[[ "$key" == $'\\033[B' ]] || exit 7
+if IFS= read -r -n 1 -t 0.5 key; then exit 8; fi
+printf '\\033[2J\\033[H'
+cat <<'SELECTED'
+${bypassScreen(2).join("\r\n")}
+SELECTED
+IFS= read -r -n 1 key
+[[ "$key" == $'\\r' ]] || exit 9
+printf '\\033[2J\\033[H'
 cat <<'IDLE'
 ${linuxFrame(["ready-ssh"])
   .map((l) => l.replace("Default (Cycle", "Bypass (Cycle"))
@@ -1641,13 +1687,17 @@ exec cat
       symlinkSync(join(dir, "env"), join(folder, "final.md"));
       await assert.rejects(files.read(folder));
       await a.connect("codeagent", r);
-      for (let i = 0; i < 40 && !a.history.includes("ready-ssh"); i++)
+      for (let i = 0; i < 80 && !a.history.includes("ready-ssh"); i++)
         await sleep(100);
       assert.ok(tty);
       assert.match(a.history, /ready-ssh/);
       await sleep(800);
       assert.equal(
         a.state.changes.filter((x) => x.includes("自动确认 Linux")).length,
+        1,
+      );
+      assert.equal(
+        a.state.changes.filter((x) => x.includes("已自动确认 Bypass")).length,
         1,
       );
       await a.submit("cpu-probe", AbortSignal.timeout(5000));

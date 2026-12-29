@@ -36,7 +36,7 @@ Windows 桌面端负责监听、显示终端和回帖。点击主界面「新增
 4. 每个容器要有 Bash、可用的 /proc、常见 Linux 工具和可执行的 codeagent。使用容器默认用户的认证。先通过登录 Bash 查找命令，找不到时尝试交互式 Bash。测试先运行 `codeagent --version`，未取得有效版本时再尝试 `codeagent -version`，支持 `1.2616.02` 和 `1.2615.02.05 (CodeAgentCLI)` 等输出。执行和手动会话在指定目录中运行，独立审查在容器 /tmp 中启动。结果在容器中的项目输出目录生成，Windows 通过 SSH 读取 final.md，无需共享盘。
    请只选择可信的 Linux 项目目录。启动手动或 Issue 执行会话后的前 30 秒内，如果 CodeAgent 显示匹配当前目录的工作区信任提示，且选中「Yes, I trust this folder」，程序会在画面稳定后发送一次 Enter，并写入会话状态记录。此操作包含已识别的 headersHelper 提示，可能使项目的 .cac 设置和 .mcp.json 中的命令生效。路径不匹配、其他风险提示、已人工接管、已开始对话时均不自动确认。独立审查使用的共享 /tmp、Windows 本机和 SSH 主机指纹确认不受影响。
 
-   **Windows 本机与 Linux 容器的新建执行、手动会话默认使用 Bypass**，启动命令为 `codeagent --dangerously-skip-permissions`。命令可能无需逐条确认就执行，请只在可信项目中启用监听，并限制允许派单的账号。独立审查会话和版本检测不传此参数。已运行的会话不会切换模式。
+   **Windows 本机与 Linux 容器的新建执行、手动会话默认使用 Bypass**，启动命令为 `codeagent --dangerously-skip-permissions`。启动前 30 秒内，程序识别到完整的 Bypass 警告时会自动选中第 2 项「Yes, I accept」，核对选中状态后仅确认本次会话。不会选择永久免提示选项。人工接管或输入后停止自动确认。命令可能无需逐条确认就执行，请只在可信项目中启用监听，并限制允许派单的账号。独立审查会话和版本检测不传此参数。已运行的会话不会切换模式。
 
    自动派单支持 Windows 带 Agent: 的状态栏和 Linux CodeAgentCLI 1.2615.02.05 的图标状态栏。执行终端等待空白输入框 30 秒超时后，监听器会在原 Issue 留下固定提示，不附终端快照，并保持 Issue 打开。已阻塞的任务不会自动重放。确认未提交任务并排除故障后，请用新编号另开任务。
 

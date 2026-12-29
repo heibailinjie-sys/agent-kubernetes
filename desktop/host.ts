@@ -1,5 +1,5 @@
 import { remoteTerminal, Remote } from "./remote";
-import { sleep, workspaceTrustPrompt } from "./core";
+import { sleep, workspaceTrustPrompt, bypassPrompt } from "./core";
 // Dedicated per-terminal child. No renderer, GitHub token or network listener.
 import { Terminal } from "@xterm/headless";
 import { createServer, Socket } from "node:net";
@@ -43,35 +43,45 @@ async function start() {
     tools = new Set<string>();
   const activity = new Activity();
   let dispatched = false;
-  // Review sessions use shared /tmp, outside the configured project.
-  let checkingTrust = !!meta.remote && meta.role !== "review";
-  const trustDeadline = Date.now() + 30000;
-  let trustCandidate = "";
-  function checkWorkspace() {
-    if (!checkingTrust) return;
+  let checkingStartup = meta.role === "worker" || meta.role === "manual";
+  let workspacePending = !!meta.remote;
+  let bypassStep: "initial" | "moved" | "accepted" = "initial";
+  const startupDeadline = Date.now() + 30000;
+  let candidate = "";
+  function checkStartup() {
+    if (!checkingStartup) return;
     if (
       stopping ||
       finished ||
-      Date.now() >= trustDeadline ||
+      Date.now() >= startupDeadline ||
       info.phase !== "unknown"
     ) {
-      checkingTrust = false;
+      checkingStartup = false;
       return;
     }
+    // Re-read the live screen after each key. Never send Down and Enter together.
     const lines = screen();
-    if (!workspaceTrustPrompt(lines, meta.cwd)) {
-      trustCandidate = "";
-      return;
-    }
-    // Require two stable observations of the live screen, including the selection.
     const current = lines.join("\n");
-    if (trustCandidate !== current) {
-      trustCandidate = current;
+    if (candidate !== current) {
+      candidate = current;
       return;
     }
-    checkingTrust = false;
-    p.write("\r");
-    change("已自动确认 Linux 项目目录信任提示");
+    if (workspacePending && workspaceTrustPrompt(lines, meta.cwd)) {
+      workspacePending = false;
+      p.write("\r");
+      change("已自动确认 Linux 项目目录信任提示");
+      return;
+    }
+    if (bypassStep === "accepted") return;
+    const action = bypassPrompt(lines);
+    if (action === "down" && bypassStep === "initial") {
+      bypassStep = "moved";
+      p.write("\x1b[B");
+    } else if (action === "accept") {
+      bypassStep = "accepted";
+      p.write("\r");
+      change("已自动确认 Bypass · 仅本次会话");
+    }
   }
   function send(packet: any) {
     if (conn?.writable) conn.write(JSON.stringify(packet) + "\n");
@@ -133,7 +143,7 @@ async function start() {
   }
   function status() {
     refresh();
-    checkWorkspace();
+    checkStartup();
     send({
       status: {
         ...info,
@@ -247,7 +257,7 @@ async function start() {
       dirty = true;
       return;
     }
-    checkingTrust = false;
+    checkingStartup = false;
     if (m.op === "mode" && meta.role !== "review") {
       manual = !!m.manual;
       if (manual) {
