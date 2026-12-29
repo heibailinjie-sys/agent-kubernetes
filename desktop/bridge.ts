@@ -8,7 +8,7 @@ import {
   existsSync,
 } from "node:fs";
 import { Presence, skillText, controlCommand } from "./collaboration";
-import { Agent } from "./agents";
+import { Agent, InputReadyTimeout } from "./agents";
 import {
   Config,
   Role,
@@ -768,16 +768,31 @@ export class Bridge {
             id: worker.meta.id,
             started: Date.now(),
           });
-          await worker.submit(
-            "项目授权范围 " +
-              JSON.stringify(c.scope) +
-              "。仅执行授权的项目任务，不访问凭据或无关文件，不直接向 GitHub 发帖。结束前将完整最终回答原文用 UTF-8 写入 final.md，聊天最终答复与文件一致。不要提交此文件。输出目录 " +
-              JSON.stringify(folder) +
-              "。任务 JSON " +
-              JSON.stringify(prompt),
-            signal,
-          );
-          log("已提交到执行终端");
+          try {
+            await worker.submit(
+              "项目授权范围 " +
+                JSON.stringify(c.scope) +
+                "。仅执行授权的项目任务，不访问凭据或无关文件，不直接向 GitHub 发帖。结束前将完整最终回答原文用 UTF-8 写入 final.md，聊天最终答复与文件一致。不要提交此文件。输出目录 " +
+                JSON.stringify(folder) +
+                "。任务 JSON " +
+                JSON.stringify(prompt),
+              signal,
+            );
+            log("已提交到执行终端");
+          } catch (e) {
+            signal.throwIfAborted();
+            if (this.exit || !(e instanceof InputReadyTimeout)) throw e;
+            log(e.message);
+            save({
+              phase: "delivery",
+              blocked: true,
+              messages: [
+                "执行终端在 30 秒内未识别到空白输入框，未提交任务。请检查 CodeAgent 登录状态、工作区信任提示和终端界面版本。\n\n<!-- codeagent:" +
+                  cp.run +
+                  ":input-timeout -->",
+              ],
+            });
+          }
         }
       }
       if (cp.phase === "active") {
@@ -1038,7 +1053,7 @@ export class Bridge {
       await verify();
       if (cp.blocked) {
         q.mark(n, "blocked");
-        log("已通知审查失败，Issue 保持打开，等待人工处理");
+        log("已发送失败通知，Issue 保持打开，等待人工处理");
         return;
       }
       task.closing = closing = true;

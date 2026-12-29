@@ -25,7 +25,7 @@ import {
   hash,
 } from "./core";
 import { networkFailure, Bridge, Queue, System } from "./bridge";
-import { Agent, metadata } from "./agents";
+import { Agent, metadata, InputReadyTimeout } from "./agents";
 const cfg = {
   ...defaults,
   repo: "demo/repo",
@@ -103,6 +103,145 @@ test("running status wins over stale completion and a draft", () => {
     identify(["Navigate ↑↓ | Select enter | Close esc"]).phase,
     "menu",
   );
+});
+
+const blankLinux =
+  "│ > Anything I can assist you with? (Ctrl+J 换行 · esc×2 清空 · ↑↓ 历史)         │";
+function linuxFrame(
+  head: string[] = [],
+  prompt = blankLinux,
+  model = "w3/default",
+) {
+  return [
+    ...head,
+    " ● New version available: 1.2616.02. Ctrl+Q ✕",
+    " ╭" + "─".repeat(80) + "╮",
+    prompt,
+    " │    │",
+    " │    │",
+    " │ Default (Cycle shift+tab) | " +
+      model +
+      "                      @  ✲  ↵  ▷   │",
+    " ╰" + "─".repeat(80) + "╯",
+    "Alt+P switch model │ Ctrl+G editor",
+  ];
+}
+test("Linux 1.2615.02.05 七种画面及 Windows 侧栏", () => {
+  const glm = "GLM-5.3-CodeAgent-Auto";
+  const screens = [
+    [...linuxFrame(), "RECENT SESSIONS   /sessions"],
+    linuxFrame(["❖ Worked for 7s · ↑ 12.3k"]),
+    linuxFrame(
+      ["❖ Worked for 10s", " /model 切换模型 command"],
+      "│ > /model [provider/model|default] │",
+    ),
+    [
+      "❖ Worked for 10s",
+      " ┃ /model",
+      " Select model ✕",
+      " │ ⌕ Search… │",
+      " ❯ 1. " + glm + " default ✓",
+      "Navigate ↑ ↓ | Config ctrl+a | Default ctrl+b | Select enter | Back esc",
+    ],
+    linuxFrame(["❖ Worked for 10s", " ┃ /model", " ┃"], blankLinux, glm),
+    [
+      ...linuxFrame(
+        [" ┃", " ⠴ Running…   █"],
+        "│ > 补充指令（Enter 排队等待发送）... │",
+        glm,
+      ),
+      "Interrupt esc",
+    ],
+    linuxFrame(["❖ Worked for 15s · ↑ 36.3k"], blankLinux, glm),
+    [
+      "❖ Worked for 6m 39s",
+      blankLinux + " file.json U",
+      " │ Bypass (Cycle shift+tab) | DeepSeek-V4.1-Flash-1214-CodeAgent | Agent: Standard @ ✲ ↵ ▷ │ SESSION",
+    ],
+  ].map(identify);
+  assert.deepEqual(
+    screens.map((x) => x.phase),
+    ["idle", "done", "command", "menu", "idle", "running", "done", "done"],
+  );
+  assert.deepEqual(
+    screens.map((x) => x.model),
+    [
+      "w3/default",
+      "w3/default",
+      "w3/default",
+      "",
+      glm,
+      glm,
+      glm,
+      "DeepSeek-V4.1-Flash-1214-CodeAgent",
+    ],
+  );
+  assert.equal(
+    identify(linuxFrame(["⊘ Interrupted after 5s"])).phase,
+    "interrupted",
+  );
+  assert.equal(
+    identify(linuxFrame([], "│ > 草稿 Anything I can assist you with? │"))
+      .phase,
+    "draft",
+  );
+  assert.equal(
+    identify([
+      ...linuxFrame(),
+      blankLinux,
+      "│ Default (Cycle shift+tab) | incomplete │",
+    ]).phase,
+    "unknown",
+  );
+});
+test("执行终端输入超时只发一次固定通知，保留原单", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-timeout-"));
+  const worker = new Agent(metadata("worker", 3, "demo", dir), () => {});
+  let attempts = 0,
+    closed = false;
+  worker.submit = async () => {
+    attempts++;
+    throw new InputReadyTimeout("private-error");
+  };
+  const messages: string[] = [];
+  const b = new Bridge(
+    { ...cfg, project: dir, debug: true },
+    "",
+    dir,
+    { ...sys, start: async () => worker },
+    async (url, opt) => {
+      if (opt?.method === "POST") {
+        const obj = JSON.parse(String(opt.body));
+        messages.push(obj.body);
+        return Response.json(obj);
+      }
+      if (opt?.method === "PATCH") closed = true;
+      return Response.json(
+        String(url).includes("comments")
+          ? messages.map((body) => ({ body }))
+          : issue,
+      );
+    },
+  );
+  try {
+    b.review = async (n, d, t) => t;
+    b.queue.add([], cfg);
+    b.queue.add([issue], cfg);
+    await b.execute(3, "v1");
+    await b.execute(3, "v1");
+    assert.equal(attempts, 1);
+    assert.equal(messages.length, 1);
+    assert.match(messages[0], /30 秒内未识别到空白输入框，未提交任务/);
+    assert.doesNotMatch(messages[0], /private|read README|快照/);
+    assert.equal(closed, false);
+    assert.equal(
+      b.queue.db.prepare("select status from jobs where n=3").get()?.status,
+      "blocked",
+    );
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
 });
 test("first cursor skips old issues and restores queued jobs", () => {
   const dir = mkdtempSync(join(tmpdir(), "ak-"));
@@ -1358,7 +1497,16 @@ TRUST
 printf '\\033[0m'
 IFS= read -r -n 1 key
 [[ "$key" == $'\\r' ]] || exit 3
-echo ready-ssh
+printf '\\033[2J\\033[H'
+cat <<'IDLE'
+${linuxFrame(["ready-ssh"]).join("\r\n")}
+IDLE
+IFS= read -r -d $'\\r' payload
+[[ "$payload" == *cpu-probe* ]] || exit 4
+printf '\\033[2J\\033[H'
+cat <<'DONE'
+${linuxFrame(["❖ Worked for 1s"]).join("\r\n")}
+DONE
 exec cat
 `,
       );
@@ -1380,6 +1528,10 @@ exec cat
         a.state.changes.filter((x) => x.includes("自动确认 Linux")).length,
         1,
       );
+      await a.submit("cpu-probe", AbortSignal.timeout(5000));
+      for (let j = 0; j < 40 && a.state.phase !== "done"; j++) await sleep(100);
+      assert.equal(a.state.phase, "done");
+      assert.equal(a.state.model, "w3/default");
       a.send({ op: "mode", manual: true });
       a.send({ op: "key", text: "remote-input\\n" });
       for (let i = 0; i < 30 && !a.history.includes("remote-input"); i++)

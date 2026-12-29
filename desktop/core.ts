@@ -198,21 +198,33 @@ export function workspaceTrustPrompt(lines: string[], cwd: string) {
 export function identify(lines: string[]) {
   const text = lines.join("\n"),
     pick = (re: RegExp) => text.match(re)?.[1]?.trim() || "";
-  const model = pick(/Cycle shift\+tab\)\s*\|\s*([^|\n]+)\|\s*Agent:/);
+  const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
+  // Match the current input box, not a model mentioned in scrollback.
+  const footer =
+    i < 0
+      ? undefined
+      : lines
+          .slice(i + 1, i + 7)
+          .map((l) =>
+            l.match(
+              /^\s*│\s*[^│|]*\(Cycle shift\+tab\)\s*\|\s*([^|│]+?)\s*(?:\|\s*Agent:|\s+@\s*✲\s*↵\s*▷\s*│)/,
+            ),
+          )
+          .find((m) => m?.[1].trim());
+  const model = footer?.[1].trim() || "";
   const metrics = {
     model,
     context: pick(/Context +([\d.kKM]+\s*\([\d.]+%\))/),
     runtime: pick(/Runtime +([\d:]+)/),
     credit: pick(/Credit +([\d.]+)/),
   };
-  const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
   const status = (phase: string, label: string, detail = "") => ({
     ...metrics,
     phase,
     label,
     detail,
   });
-  if (/Navigate ↑↓.*Select enter.*Close esc/.test(text))
+  if (/Navigate ↑\s*↓.*Select enter.*(?:Close|Back) esc/.test(text))
     return status("menu", "模型菜单");
   const running = (i < 0 ? lines : lines.slice(Math.max(0, i - 10), i)).find(
     (l) => /^\s*[⠀-⣿]?\s*Running(?:…|\.\.\.)/.test(l),
@@ -223,10 +235,13 @@ export function identify(lines: string[]) {
     /^\s*Interrupt esc/m.test(text)
   )
     return status("running", "运行中", running?.match(/\([^)]+\)/)?.[0]);
-  if (i < 0 || !lines.slice(i, i + 7).some((l) => l.includes("Agent:")))
-    return status("unknown", "待确认");
+  if (i < 0 || !footer) return status("unknown", "待确认");
   if (/^\s*│\s*>\s*\//.test(lines[i])) return status("command", "命令候选");
-  if (!lines[i].includes("Anything I can assist you with?"))
+  if (
+    !/^\s*│\s*>\s+Anything I can assist you with\?\s*(?:\(Ctrl\+J [^│]*\))?\s*(?:│|$)/.test(
+      lines[i],
+    )
+  )
     return status("draft", "已有草稿");
   for (let j = i - 1; j >= 0; j--) {
     if (/^\s*┃/.test(lines[j])) break;

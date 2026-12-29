@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 
 import { Frame, Meta, Role, Status, uid, sleep, identify } from "./core";
+export class InputReadyTimeout extends Error {}
 export class Agent {
   socket?: Socket;
   history = "";
@@ -200,7 +201,7 @@ export class Agent {
       }
       await sleep(200);
     }
-    throw Error("未识别到空白输入框，请核对登录或信任提示");
+    throw new InputReadyTimeout("未识别到空白输入框，请核对登录或信任提示");
   }
 }
 export function metadata(
