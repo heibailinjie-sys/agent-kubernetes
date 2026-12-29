@@ -35,7 +35,48 @@ import {
   hash,
 } from "./core";
 import { networkFailure, Bridge, Queue, System } from "./bridge";
-import { Agent, metadata, InputReadyTimeout } from "./agents";
+import {
+  Agent,
+  metadata,
+  InputReadyTimeout,
+  checkRuntime,
+  startupFailure,
+} from "./agents";
+test("Windows 终端启动检查定位缺失或空的 ICU 文件，区分普通连接错误", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-icu-"));
+  try {
+    const exe = join(dir, "Agent Kubernetes.exe"),
+      data = join(dir, "icudtl.dat");
+    assert.throws(() => checkRuntime(exe), /icudtl.dat.*ENOENT/);
+    writeFileSync(data, "");
+    assert.throws(() => checkRuntime(exe), /icudtl.dat/);
+    writeFileSync(data, "fixture");
+    checkRuntime(exe);
+    const msg = startupFailure(
+      "[1229/210348.694:ERROR:base\\i18n\\icu_util.cc:237] Invalid file descriptor to ICU data received.",
+      "退出码 1",
+    );
+    assert.match(msg, /icudtl.dat/);
+    assert.match(msg, /win-unpacked/);
+    assert.equal(startupFailure("SSH 认证失败", "退出码 1"), "SSH 认证失败");
+    assert.match(startupFailure("", "退出码 3"), /退出码 3/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+test(
+  "终端宿主提前退出时立即报错，无需等完整连接超时",
+  { timeout: 6000 },
+  async () => {
+    const a = new Agent(
+      metadata("manual", 0, "bad executable", tmpdir()),
+      () => {},
+    );
+    await assert.rejects(
+      a.connect(join(tmpdir(), "missing-" + uid() + ".exe")),
+    );
+  },
+);
 const cfg = {
   ...defaults,
   repo: "demo/repo",

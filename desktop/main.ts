@@ -96,8 +96,12 @@ function isLocalSession(key: string) {
   return !!profile && !profile.remote;
 }
 function open(key: string) {
+  const terminal = agents.get(key);
+  if (terminal && !terminal.state.pid)
+    throw Error("终端正在启动，请等待连接成功。");
   const old = windows.get(key);
   if (old) {
+    if (terminal && !old.isVisible() && !old.isMinimized()) return;
     if (old.isMinimized()) old.restore();
     old.show();
     old.focus();
@@ -133,10 +137,47 @@ function open(key: string) {
   w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   w.webContents.on("will-navigate", (e) => e.preventDefault());
   w.on("closed", () => windows.delete(key));
-  w.once("ready-to-show", () => {
+  const show = () => {
+    if (w.isDestroyed()) return;
     if (isLocalSession(key)) w.maximize();
     w.show();
-  });
+  };
+  let failed = false;
+  function failWindow(reason: string) {
+    if (failed || exiting || w.isDestroyed()) return;
+    failed = true;
+    const message = "会话窗口加载失败 · " + reason;
+    log(message);
+    w.destroy();
+    void dialog.showMessageBox({
+      type: "error",
+      message,
+      detail:
+        "窗口故障不会自动停止任务。请从主界面检查会话状态，确认程序文件完整后重新打开窗口。",
+    });
+  }
+  if (terminal) {
+    // A painted Electron window is not evidence that xterm and IPC are ready.
+    const timer = setTimeout(() => failWindow("等待终端界面就绪超时"), 15000);
+    w.once("closed", () => clearTimeout(timer));
+    w.webContents.ipc.once("session-ready", (_event, ok) => {
+      clearTimeout(timer);
+      if (ok === true) show();
+      else failWindow("无法初始化终端或读取会话状态");
+    });
+    w.webContents.on("preload-error", () => failWindow("预加载脚本不可用"));
+    w.webContents.on("render-process-gone", (_event, details) =>
+      failWindow(
+        "渲染进程退出（" + details.reason + "，" + details.exitCode + "）",
+      ),
+    );
+    w.webContents.on(
+      "did-fail-load",
+      (_event, code, _message, _url, mainFrame) => {
+        if (mainFrame) failWindow("页面加载失败（" + code + "）");
+      },
+    );
+  } else w.once("ready-to-show", show);
   w.on("close", (e) => {
     if (!main || exiting) return;
     if (
@@ -161,7 +202,16 @@ function open(key: string) {
     exiting = true;
     app.quit();
   });
-  void w.loadFile(join(__dirname, "../desktop/app.html"), { hash: key });
+  void w
+    .loadFile(join(__dirname, "../desktop/app.html"), { hash: key })
+    .catch(() => {
+      if (terminal) failWindow("应用页面文件不可用");
+      else if (!exiting && !w.isDestroyed())
+        dialog.showErrorBox(
+          "界面加载失败",
+          "请检查应用目录是否完整，退出后重新启动程序。",
+        );
+    });
 }
 function attach(meta: Meta) {
   const a = new Agent(meta, (m) => {
@@ -343,12 +393,14 @@ function setup() {
         return {
           profiles: profiles.map(summary),
           agents: [...agents.values()]
-            .filter((a) => !a.closed)
+            .filter((a) => !a.closed && a.state.pid)
             .map((a) => a.publicInfo()),
           logs,
         };
       if (op === "open") {
-        if (agents.has(arg)) open(arg);
+        if (!agents.has(arg))
+          throw Error("会话已结束或启动失败，请查看活动记录。");
+        open(arg);
         return;
       }
       if (op === "add") {

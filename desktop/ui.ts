@@ -1,4 +1,5 @@
 declare const desk: {
+  sessionReady: (ok: boolean) => void;
   request: (op: string, arg?: any) => Promise<any>;
   frames: (fn: (msg: any) => void) => void;
 };
@@ -1002,4 +1003,8 @@ async function terminalWindow() {
 }
 if (route.startsWith("settings:")) void preferences();
 else if (route === "home") home();
-else terminalWindow();
+else
+  void terminalWindow().then(
+    () => desk.sessionReady(true),
+    () => desk.sessionReady(false),
+  );

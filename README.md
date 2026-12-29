@@ -4,7 +4,7 @@ Windows x64 桌面应用，用于管理 CodeAgent 交互终端和 GitHub Issue �
 
 ## 首次使用
 
-在支持 ConPTY 的 Windows 10/11 x64 电脑上打开 Agent-Kubernetes-1.0.0-x64.exe。首次启动会解压到临时目录。当前版本未签名，企业设备请遵循本地软件策略。点击主窗口顶部绿色的「使用说明」可离线查看以下流程。
+在支持 ConPTY 的 Windows 10/11 x64 电脑上打开 Agent-Kubernetes-1.0.0-x64.exe。每次启动便携版使用独立临时目录，避免重复打开时清理其他实例的资源。当前版本未签名，企业设备请遵循本地软件策略。点击主窗口顶部绿色的「使用说明」可离线查看以下流程。
 
 1. **安装并登录 CodeAgent**。在执行任务的 Windows 本机或 Linux 容器中，用实际执行账号启动 `codeagent`，完成登录并确认能收到对话回复。
 2. **准备 GitHub 派单仓库**。确认仓库启用了 Issues，且派单账号可以创建 Issue。例如 `https://github.com/team/project` 对应 `team/project`，源码可以放在别处。
@@ -17,6 +17,10 @@ Windows x64 桌面应用，用于管理 CodeAgent 交互终端和 GitHub Issue �
 > 请按上面的派单规则，给 [local-agent] 新建一张 GitHub Issue，执行只读测试。只读取项目根目录 README.md 的第一行标题，文件不存在就说明原因，不修改任何文件。请发我 Issue 链接，跟进到 Agent 回帖并核对结果。
 
 打开任务链接，确认标题标记正确，且 Agent 在该 Issue 下回帖说明了结果。修改已有配置前，暂停该 Agent 接单并结束其会话。
+
+### 启动失败或会话白屏
+
+活动记录中出现 ICU、icudtl.dat 或 Invalid file descriptor to ICU data received 时，先检查 Windows 桌面运行文件。即使只连接 Linux，启动终端也需要本机 Electron 文件。请等已有任务结束后完全退出桌面程序，再重新打开一次。若仍失败，使用构建产物 `release/win-unpacked` 整个目录，在稳定位置运行其中的 `Agent Kubernetes.exe`，不要只复制 exe。核对同目录的 `icudtl.dat`、`resources/app/dist/host.js` 和 `resources/app/desktop/app.html`，并检查临时目录清理及安全软件隔离记录。窗口故障后先在主界面核对现有会话，避免重复启动任务。
 
 ### 本机检测与手动使用
 

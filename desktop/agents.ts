@@ -2,9 +2,40 @@ import type { Remote } from "./remote";
 import { createConnection, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
+import { openSync, closeSync, fstatSync } from "node:fs";
 
 import { Frame, Meta, Role, Status, uid, sleep, identify } from "./core";
+const icuHelp =
+  "Windows 桌面运行环境 · Electron 无法读取 ICU 数据（icudtl.dat）。请在任务结束后完全退出并重新启动便携版。若仍失败，请从完整的 win-unpacked 目录运行 Agent Kubernetes.exe，检查临时目录清理和文件隔离记录。";
+export function checkRuntime(executable: string) {
+  try {
+    const fd = openSync(join(dirname(executable), "icudtl.dat"), "r");
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || !stat.size) throw Error();
+    } finally {
+      closeSync(fd);
+    }
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    throw Error(icuHelp + (code ? "（" + code + "）" : ""));
+  }
+}
+export function startupFailure(stderr: string, exit: string) {
+  if (
+    /icu_util\.cc|Invalid file descriptor to ICU data|icudtl\.dat/i.test(stderr)
+  )
+    return icuHelp;
+  return (
+    stderr.trim() ||
+    (exit
+      ? "本地终端子进程在就绪前退出（" +
+        exit +
+        "），请检查桌面程序文件是否完整。"
+      : "终端启动或重连失败，请核对 CodeAgent 安装、PATH 及启动目录")
+  );
+}
 export class InputReadyTimeout extends Error {}
 export class Agent {
   socket?: Socket;
@@ -71,8 +102,11 @@ export class Agent {
     };
   }
   async connect(entry?: string, remote?: Remote) {
-    let failure = "";
+    let failure = "",
+      exited = "";
     if (entry !== undefined) {
+      if (process.platform === "win32" && process.versions.electron)
+        checkRuntime(process.execPath);
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
       const child = spawn(process.execPath, [join(__dirname, "host.js")], {
         env,
@@ -82,17 +116,23 @@ export class Agent {
       });
       child.stdin!.on("error", () => {});
       child.stdin!.end(JSON.stringify({ ...this.meta, entry, remote }));
-      child.stderr!.on(
-        "data",
-        (data) => (failure += String(data).slice(0, 400)),
-      );
-      child.on("error", (e) => (failure = e.message));
+      child.stderr!.on("data", (data) => {
+        if (failure.length < 2048)
+          failure += String(data).slice(0, 2048 - failure.length);
+      });
+      child.once("error", (e) => {
+        failure = e.message;
+        exited = "启动失败";
+      });
+      child.once("exit", (code, signal) => {
+        exited = signal || "退出码 " + code;
+      });
       child.unref();
       (child.stderr as any).unref?.();
     }
     const until =
       Date.now() + (entry === undefined ? 1800 : remote ? 30000 : 10000);
-    while (Date.now() < until) {
+    while (Date.now() < until && !exited) {
       const s =
         process.platform === "win32"
           ? createConnection(this.meta.pipe)
@@ -137,16 +177,14 @@ export class Agent {
         }
       });
       this.send({ auth: this.meta.secret });
-      for (let i = 0; i < 30 && !this.closed; i++) {
+      for (let i = 0; i < 30 && !this.closed && !exited; i++) {
         await sleep(100);
         if (this.state.pid && !this.closed) return this;
       }
       s.destroy();
       break;
     }
-    throw Error(
-      failure || "终端启动或重连失败，请核对 CodeAgent 安装、PATH 及启动目录",
-    );
+    throw Error(startupFailure(failure, exited));
   }
   send(m: any) {
     if (this.closed || !this.socket?.writable) throw Error("终端已关闭");
