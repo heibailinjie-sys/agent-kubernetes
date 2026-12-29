@@ -396,6 +396,7 @@ async function preferences() {
  ${field("container", '<input id="container" placeholder="my-container">')}
  <button type="button" id="test">测试连接</button>
  <small class="wide wrap" id="testStatus"></small>
+ <small class="wide warn">仅配置可信项目。Linux 启动时会自动确认匹配的目录信任提示，项目中的 .cac 配置和 .mcp.json 的 headersHelper 命令可能自动执行。</small>
  </div>
  ${field("project", '<span class="row"><input id="project" placeholder="选择 CodeAgent 工作目录"><button type="button" data-pick="project">浏览…</button></span>', true)}
  <div class="wide row" id="localVersion"><small id="version" role="status">正在检测 CodeAgent…</small><button type="button" id="retry" style="display:none">重新检测</button></div>

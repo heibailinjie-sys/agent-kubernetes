@@ -7,6 +7,7 @@ import { join } from "node:path";
 import {
   restoreConfig,
   profileTemplate,
+  workspaceTrustPrompt,
   defaults,
   missingForWatch,
   decision,
@@ -1214,6 +1215,51 @@ test(
   },
 );
 
+function trustScreen(cwd: string) {
+  return [
+    "Accessing workspace:",
+    "",
+    cwd,
+    "Quick safety check: Is this a project you created or one you trust? If not, review what's in this folder first.",
+    "CodeAgent will load .cac contents (skill, mcp, hook, command, etc.) and be able to read, edit, and execute files here.",
+    "",
+    "▲ This folder runs commands to mint HTTP headers (headersHelper), declared in .mcp.json.",
+    "These will apply without asking. Only proceed if you trust this configuration.",
+    "No additional risks detected.",
+    "",
+    "> Yes, I trust this folder",
+    "  No, exit",
+    "Select option ↑ ↓ | Scroll risks Ctrl+↑ ↓ | Confirm Enter | No, exit Esc",
+  ];
+}
+test("Linux 首次信任仅匹配本项目、完整提示和默认 Yes 选项", () => {
+  const lines = trustScreen("/data1");
+  assert.ok(workspaceTrustPrompt(lines, "/data1/"));
+  assert.ok(
+    workspaceTrustPrompt([...lines.slice(0, 6), ...lines.slice(8)], "/data1"),
+  );
+  assert.ok(!workspaceTrustPrompt(lines, "/data"));
+  assert.ok(!workspaceTrustPrompt(lines.slice(0, -1), "/data1"));
+  assert.ok(!workspaceTrustPrompt([...lines, "Continue?"], "/data1"));
+  assert.ok(
+    !workspaceTrustPrompt(
+      lines.map((l) => l.replace("  No, exit", "> No, exit")),
+      "/data1",
+    ),
+  );
+  assert.ok(
+    !workspaceTrustPrompt(
+      lines.map((l) => l.replace("headersHelper", "other command")),
+      "/data1",
+    ),
+  );
+  assert.ok(
+    !workspaceTrustPrompt(
+      lines.map((l) => l.replace("> Yes", "  Yes")),
+      "/data1",
+    ),
+  );
+});
 test(
   "SSH 真实握手、指纹锁定、模拟 Docker、远程结果与独立进程退出核验",
   { skip: process.platform !== "linux", timeout: 35000 },
@@ -1305,6 +1351,13 @@ test(
         `#!/bin/bash
 if [ "$1" = --version ]; then exit 2; fi
 if [ "$1" = -version ]; then echo '1.2615.02.05 (CodeAgentCLI)' >&2; exit; fi
+printf '\\033[2J\\033[H\\033[33m'
+cat <<'TRUST'
+${trustScreen(dir).join("\r\n")}
+TRUST
+printf '\\033[0m'
+IFS= read -r -n 1 key
+[[ "$key" == $'\\r' ]] || exit 3
 echo ready-ssh
 exec cat
 `,
@@ -1318,9 +1371,15 @@ exec cat
       symlinkSync(join(dir, "env"), join(folder, "final.md"));
       await assert.rejects(files.read(folder));
       await a.connect("codeagent", r);
-      for (let i = 0; i < 25 && !a.history; i++) await sleep(100);
+      for (let i = 0; i < 40 && !a.history.includes("ready-ssh"); i++)
+        await sleep(100);
       assert.ok(tty);
       assert.match(a.history, /ready-ssh/);
+      await sleep(800);
+      assert.equal(
+        a.state.changes.filter((x) => x.includes("自动确认 Linux")).length,
+        1,
+      );
       a.send({ op: "mode", manual: true });
       a.send({ op: "key", text: "remote-input\\n" });
       for (let i = 0; i < 30 && !a.history.includes("remote-input"); i++)
@@ -1331,6 +1390,41 @@ exec cat
       for (let i = 0; i < 100 && !a.closed; i++) await sleep(100);
       assert.ok(a.confirmedAt);
       assert.throws(() => process.kill(a.state.pid, 0), { code: "ESRCH" });
+      // Deliver the same screen only after the user takes over.
+      const taken = new Agent(
+        metadata("worker", 4, "manual takeover", dir),
+        () => {},
+      );
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/bin/bash
+IFS= read -r line
+printf '\\033[2J\\033[H'
+cat <<'TRUST'
+${trustScreen(dir).join("\r\n")}
+TRUST
+IFS= read -r -n 1 key
+echo received-key
+exec cat
+`,
+      );
+      try {
+        await taken.connect("codeagent", r);
+        taken.send({ op: "mode", manual: true });
+        taken.send({ op: "key", text: "show\n" });
+        for (let i = 0; i < 30 && !taken.history.includes("Confirm Enter"); i++)
+          await sleep(100);
+        assert.match(taken.history, /Confirm Enter/);
+        await sleep(1100);
+        assert.doesNotMatch(taken.history, /received-key/);
+        taken.send({ op: "key", text: "\r" });
+        for (let i = 0; i < 30 && !taken.history.includes("received-key"); i++)
+          await sleep(100);
+        assert.match(taken.history, /received-key/);
+      } finally {
+        taken.stop();
+        for (let i = 0; i < 80 && !taken.closed; i++) await sleep(100);
+      }
     } finally {
       a.stop();
       server.close();

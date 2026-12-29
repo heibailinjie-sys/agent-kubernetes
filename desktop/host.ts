@@ -1,5 +1,5 @@
 import { remoteTerminal, Remote } from "./remote";
-import { sleep } from "./core";
+import { sleep, workspaceTrustPrompt } from "./core";
 // Dedicated per-terminal child. No renderer, GitHub token or network listener.
 import { Terminal } from "@xterm/headless";
 import { createServer, Socket } from "node:net";
@@ -43,6 +43,36 @@ async function start() {
     tools = new Set<string>();
   const activity = new Activity();
   let dispatched = false;
+  // Review sessions use shared /tmp, outside the configured project.
+  let checkingTrust = !!meta.remote && meta.role !== "review";
+  const trustDeadline = Date.now() + 30000;
+  let trustCandidate = "";
+  function checkWorkspace() {
+    if (!checkingTrust) return;
+    if (
+      stopping ||
+      finished ||
+      Date.now() >= trustDeadline ||
+      info.phase !== "unknown"
+    ) {
+      checkingTrust = false;
+      return;
+    }
+    const lines = screen();
+    if (!workspaceTrustPrompt(lines, meta.cwd)) {
+      trustCandidate = "";
+      return;
+    }
+    // Require two stable observations of the live screen, including the selection.
+    const current = lines.join("\n");
+    if (trustCandidate !== current) {
+      trustCandidate = current;
+      return;
+    }
+    checkingTrust = false;
+    p.write("\r");
+    change("已自动确认 Linux 项目目录信任提示");
+  }
   function send(packet: any) {
     if (conn?.writable) conn.write(JSON.stringify(packet) + "\n");
   }
@@ -103,6 +133,7 @@ async function start() {
   }
   function status() {
     refresh();
+    checkWorkspace();
     send({
       status: {
         ...info,
@@ -216,6 +247,7 @@ async function start() {
       dirty = true;
       return;
     }
+    checkingTrust = false;
     if (m.op === "mode" && meta.role !== "review") {
       manual = !!m.manual;
       if (manual) {

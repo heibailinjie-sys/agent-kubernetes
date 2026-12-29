@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix } from "node:path";
 import { statSync } from "node:fs";
 export const uid = () => randomBytes(16).toString("hex");
 export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -148,6 +148,52 @@ export function parseIssue(issue: any, c: Config) {
   )
     throw Error("Issue 正文格式错误或过长");
   return m[1].trim();
+}
+// Only the launch screen of the configured Linux project is eligible.
+export function workspaceTrustPrompt(lines: string[], cwd: string) {
+  if (!posix.isAbsolute(cwd)) return false;
+  const rows = lines.map((l) => l.trim()).filter(Boolean);
+  const heading = rows.findIndex((l) => l === "Accessing workspace:");
+  if (
+    heading < 0 ||
+    rows[heading + 1] !== (posix.normalize(cwd).replace(/\/$/, "") || "/")
+  )
+    return false;
+  const yes = rows.findIndex((l) =>
+    /^[>❯]\s+Yes, I trust this folder$/.test(l),
+  );
+  if (yes <= heading + 2 || rows[yes + 1] !== "No, exit") return false;
+  const footer = rows
+    .slice(yes + 2)
+    .join(" ")
+    .replace(/\s+/g, " ");
+  if (
+    !/^Select option ↑ ↓ \| (?:Scroll risks Ctrl\+↑ ↓ \| )?Confirm Enter \| No, exit Esc$/.test(
+      footer,
+    )
+  )
+    return false;
+  // The terminal may wrap the safety notice between words.
+  const notice = rows
+    .slice(heading + 2, yes)
+    .join("")
+    .replace(/\s/g, "");
+  const intro =
+    "Quick safety check: Is this a project you created or one you trust? If not, review what's in this folder first.";
+  const access =
+    "CodeAgent will load .cac contents (skill, mcp, hook, command, etc.) and be able to read, edit, and execute files here.";
+  const helper =
+    "▲ This folder runs commands to mint HTTP headers (headersHelper), declared in .mcp.json. These will apply without asking.";
+  const normal = (intro + access).replace(/\s/g, "");
+  if (!notice.startsWith(normal)) return false;
+  const rest = notice.slice(normal.length);
+  return [
+    "",
+    "Only proceed if you trust this configuration.",
+    "No additional risks detected.",
+    helper +
+      " Only proceed if you trust this configuration. No additional risks detected.",
+  ].some((message) => rest === message.replace(/\s/g, ""));
 }
 export function identify(lines: string[]) {
   const text = lines.join("\n"),
