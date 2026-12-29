@@ -1,3 +1,4 @@
+import type { Role } from "./core";
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import { join, delimiter, extname, isAbsolute } from "node:path";
@@ -29,12 +30,18 @@ async function locate(names: string[], path: string) {
       "，请检查安装和 PATH，修改环境变量后重启应用",
   );
 }
+export function sessionArgs(role: Role) {
+  return role === "worker" || role === "manual"
+    ? ["--dangerously-skip-permissions"]
+    : [];
+}
 export async function command(
   file: string,
-  probe = false,
+  purpose: Role | "version",
   windows = process.platform === "win32",
 ) {
-  const args = probe ? ["--version"] : [];
+  const args =
+    purpose === "version" ? ["--version"] : windows ? sessionArgs(purpose) : [];
   if (!windows || extname(file).toLowerCase() === ".exe") return { file, args };
   switch (extname(file).toLowerCase()) {
     case ".ps1":
@@ -48,7 +55,11 @@ export async function command(
       return {
         file: process.env.ComSpec || "cmd.exe",
         args:
-          '/d /v:off /s /c ""' + file + '"' + (probe ? " --version" : "") + '"',
+          '/d /v:off /s /c ""' +
+          file +
+          '"' +
+          (args.length ? " " + args.join(" ") : "") +
+          '"',
       };
     default:
       throw Error("不支持的 CodeAgent 入口");
@@ -70,7 +81,7 @@ async function detect(path: string) {
       : ["codeagent"],
     path,
   );
-  const cmd = await command(entry, true);
+  const cmd = await command(entry, "version");
   const { stdout, stderr } = await promisify(execFile)(
     cmd.file,
     typeof cmd.args === "string" ? [cmd.args] : cmd.args,

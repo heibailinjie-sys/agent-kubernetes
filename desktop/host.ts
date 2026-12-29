@@ -18,10 +18,10 @@ async function start() {
     rows: 42,
     scrollback: 0,
   });
-  const cmd = meta.remote ? undefined : await command(meta.entry);
+  const cmd = meta.remote ? undefined : await command(meta.entry, meta.role);
   const env = { ...agentEnv(), TERM: "xterm-256color" };
   const p = meta.remote
-    ? await remoteTerminal(meta.remote, meta.cwd, meta.id)
+    ? await remoteTerminal(meta.remote, meta.cwd, meta.id, meta.role)
     : spawn(cmd!.file, cmd!.args, {
         cwd: meta.cwd,
         env,

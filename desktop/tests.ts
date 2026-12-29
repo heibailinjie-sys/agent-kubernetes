@@ -1237,16 +1237,53 @@ test("CodeAgent 版本与 Windows 带空格的启动路径", async () => {
   assert.throws(() => parseVersion("not installed"));
   const path = "C:\\Program Files\\codeagent.cmd";
   assert.equal(
-    (await command(path, true, true)).args,
+    (await command(path, "version", true)).args,
     '/d /v:off /s /c ""' + path + '" --version"',
   );
   assert.equal(
-    (await command(path, false, true)).args,
+    (await command(path, "review", true)).args,
     '/d /v:off /s /c ""' + path + '""',
   );
-  assert.deepEqual((await command("codeagent.exe", true, true)).args, [
+  assert.deepEqual((await command("codeagent.exe", "version", true)).args, [
     "--version",
   ]);
+});
+test("Windows 执行和手动会话使用 Bypass，独立审查与版本检测不继承", async () => {
+  const flag = "--dangerously-skip-permissions";
+  const dir = mkdtempSync(join(tmpdir(), "ak pwsh "));
+  const old = process.env.PATH;
+  try {
+    writeFileSync(join(dir, "pwsh.exe"), "");
+    process.env.PATH = dir;
+    for (const role of ["worker", "manual", "review", "version"] as const) {
+      const args =
+        role === "version" ? ["--version"] : role === "review" ? [] : [flag];
+      assert.deepEqual((await command("codeagent.exe", role, true)).args, args);
+      const ps = join(dir, "codeagent.ps1");
+      assert.deepEqual((await command(ps, role, true)).args, [
+        "-NoLogo",
+        "-NoProfile",
+        "-File",
+        ps,
+        ...args,
+      ]);
+      for (const ext of ["cmd", "bat"]) {
+        const path = join(dir, "codeagent." + ext);
+        assert.equal(
+          (await command(path, role, true)).args,
+          '/d /v:off /s /c ""' +
+            path +
+            '"' +
+            (args.length ? " " + args[0] : "") +
+            '"',
+        );
+      }
+    }
+  } finally {
+    if (old === undefined) delete process.env.PATH;
+    else process.env.PATH = old;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 test("失败后手动重试，设置、监听与多个会话只检测一次", async () => {
   const dir = mkdtempSync(join(tmpdir(), "codeagent test "));
@@ -1489,7 +1526,8 @@ test(
         join(dir, "codeagent"),
         `#!/bin/bash
 if [ "$1" = --version ]; then exit 2; fi
-if [ "$1" = -version ]; then echo '1.2615.02.05 (CodeAgentCLI)' >&2; exit; fi
+if [ "$#" = 1 ] && [ "$1" = -version ]; then echo '1.2615.02.05 (CodeAgentCLI)' >&2; exit; fi
+[[ "$#" == 1 && "$1" == --dangerously-skip-permissions ]] || exit 6
 printf '\\033[2J\\033[H\\033[33m'
 cat <<'TRUST'
 ${trustScreen(dir).join("\r\n")}
@@ -1499,13 +1537,17 @@ IFS= read -r -n 1 key
 [[ "$key" == $'\\r' ]] || exit 3
 printf '\\033[2J\\033[H'
 cat <<'IDLE'
-${linuxFrame(["ready-ssh"]).join("\r\n")}
+${linuxFrame(["ready-ssh"])
+  .map((l) => l.replace("Default (Cycle", "Bypass (Cycle"))
+  .join("\r\n")}
 IDLE
 IFS= read -r -d $'\\r' payload
 [[ "$payload" == *cpu-probe* ]] || exit 4
 printf '\\033[2J\\033[H'
 cat <<'DONE'
-${linuxFrame(["❖ Worked for 1s"]).join("\r\n")}
+${linuxFrame(["❖ Worked for 1s"])
+  .map((l) => l.replace("Default (Cycle", "Bypass (Cycle"))
+  .join("\r\n")}
 DONE
 exec cat
 `,

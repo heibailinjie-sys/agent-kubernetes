@@ -2,8 +2,8 @@ import { Client, ClientChannel } from "ssh2";
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { posix } from "node:path";
-import { parseVersion } from "./codeagent";
-import { sleep } from "./core";
+import { parseVersion, sessionArgs } from "./codeagent";
+import { sleep, type Role } from "./core";
 
 export type Endpoint = {
   host: string;
@@ -215,7 +215,12 @@ export function processScript(pid: number, start: string, stop: boolean) {
   ].join("\n");
 }
 
-export async function remoteTerminal(r: Remote, cwd: string, id: string) {
+export async function remoteTerminal(
+  r: Remote,
+  cwd: string,
+  id: string,
+  role: Role,
+) {
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("无效会话标识");
   const ssh = await connect(r);
   const marker = "AK-" + id + ":";
@@ -224,7 +229,8 @@ export async function remoteTerminal(r: Remote, cwd: string, id: string) {
     quote(cwd) +
     " || exit 2; s=$(cat /proc/$$/stat) || exit 2; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); printf '\\n" +
     marker +
-    '%s:%s\\n\' "$$" "$tick"; exec codeagent';
+    '%s:%s\\n\' "$$" "$tick"; exec ' +
+    ["codeagent", ...sessionArgs(role)].join(" ");
   let pid = 0,
     start = "",
     closed = false,
