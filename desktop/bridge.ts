@@ -29,7 +29,6 @@ export type System = {
     issue: number,
     title: string,
     cwd: string,
-    entry: string,
   ) => Promise<Agent>;
   find: (id: string) => Agent | undefined;
   log: (s: string) => void;
@@ -489,7 +488,6 @@ export class Bridge {
       n,
       dir === "in" ? "入站审查" : "回帖审查",
       folder,
-      this.cfg.review_agent || this.cfg.agent,
     );
     const cancel = () => a.stop();
     signal.addEventListener("abort", cancel, { once: true });
@@ -689,7 +687,7 @@ export class Bridge {
           );
           mkdirSync(folder);
           signal.throwIfAborted();
-          worker = await sys.start("worker", n, title, c.project, c.agent);
+          worker = await sys.start("worker", n, title, c.project);
           await verify();
           const prior = await readControls();
           save({

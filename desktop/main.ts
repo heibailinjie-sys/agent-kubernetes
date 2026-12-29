@@ -1,3 +1,4 @@
+import { installation } from "./codeagent";
 import {
   app,
   net,
@@ -141,12 +142,14 @@ function attach(meta: Meta) {
   agents.set(meta.id, a);
   return a;
 }
+const checkCodeAgent = installation();
 const sys: System = {
   encrypt,
   decrypt,
   log,
   find: (id) => agents.get(id),
-  start: async (role: Role, issue, title, cwd, entry) => {
+  start: async (role: Role, issue, title, cwd) => {
+    const { entry } = await checkCodeAgent();
     const label = issue ? "#" + issue + " · " + title : title;
     const a = attach({
       ...metadata(role, issue, label, cwd),
@@ -167,7 +170,9 @@ const sys: System = {
     }
   },
 };
-function listen() {
+async function listen() {
+  await checkCodeAgent();
+  if (exiting) return;
   if (bridge?.listening) return;
   c = settings(c);
   const missing = missingForWatch(c, !!token);
@@ -233,16 +238,23 @@ function setup() {
           if (bridge?.listening) {
             bridge.stop();
             log("暂停接单，已开始的任务继续执行");
-          } else listen();
+          } else await listen();
           return;
         case "new":
-          if (!c.project) throw Error("请先在设置中选择项目目录");
-          await sys.start("manual", 0, "手动会话", c.project, c.agent);
+          if (!c.project)
+            throw Error("请先在设置中选择项目目录（CodeAgent 启动目录）");
+          await sys.start("manual", 0, "手动会话", c.project);
           return;
       }
     }
     if (key === "settings") {
       switch (op) {
+        case "version":
+          try {
+            return { version: (await checkCodeAgent(arg === true)).version };
+          } catch (e) {
+            return { error: (e as Error).message };
+          }
         case "read":
           return {
             ...c,
@@ -255,16 +267,7 @@ function setup() {
           };
         case "browse": {
           const r = await dialog.showOpenDialog(w, {
-            properties: [arg === "project" ? "openDirectory" : "openFile"],
-            filters:
-              arg === "project"
-                ? []
-                : [
-                    {
-                      name: "CodeAgent",
-                      extensions: ["exe", "cmd", "bat", "ps1"],
-                    },
-                  ],
+            properties: ["openDirectory"],
           });
           return r.filePaths[0];
         }
@@ -360,13 +363,19 @@ async function init() {
   const raw = get("settings");
   if (raw) {
     const saved = JSON.parse(raw);
-    c = { ...defaults, ...saved.config };
+    c = Object.fromEntries(
+      Object.keys(defaults).map((k) => [
+        k,
+        saved.config?.[k] ?? defaults[k as keyof Config],
+      ]),
+    ) as Config;
     try {
       if (saved.secret) token = decrypt(saved.secret);
     } catch {
       log("凭据解密失败，请重新设置 Token");
     }
   }
+  void checkCodeAgent().catch((e) => log(e.message));
   setup();
   const live = get("live");
   if (live)
@@ -395,7 +404,7 @@ async function init() {
   }, 2500);
   if (c.auto || [...agents.values()].some((a) => a.meta.role === "worker"))
     try {
-      listen();
+      await listen();
     } catch (e) {
       log(String(e));
     }

@@ -136,7 +136,7 @@ export class Agent {
       break;
     }
     throw Error(
-      failure || "终端启动或重连失败，请核对 CodeAgent 入口及工作目录",
+      failure || "终端启动或重连失败，请核对 CodeAgent 安装、PATH 及启动目录",
     );
   }
   send(m: any) {

@@ -5,7 +5,7 @@ Windows x64 桌面应用，用于管理 CodeAgent 交互终端和 GitHub Issue �
 ## 首次使用
 
 1. 在支持 ConPTY 的 Windows 10/11 x64 电脑上双击 Agent-Kubernetes-1.0.0-x64.exe。首次启动需要解压到临时目录。当前版本未签名，企业设备请遵循本地软件策略。
-2. 打开「设置」。手动会话只需指定工作目录。CodeAgent 不在 PATH 中时，浏览选择 .exe 或 .cmd，也支持 .bat 和合规的 .ps1 入口。仅 .ps1 入口需要 pwsh。审查入口留空时使用相同的 CodeAgent，新建独立进程。
+2. 在「设置」选择「项目目录（CodeAgent 启动目录）」。应用启动时从 PATH 查找 CodeAgent，在后台运行一次 `codeagent --version`，设置页显示检测结果（例如 1.2616.02）。检测失败时可以保存设置，修复后点击「重新检测」再启动会话或监听。修改系统 PATH 后请重启应用。支持 .exe、.cmd、.bat 和符合本机策略的 .ps1（需要 pwsh）。手动、执行和独立审查会话共用检测通过的入口。
 3. 点击「保存设置」后可用「新建会话」启动多个手动终端。启动的 Agent 会显示在主窗口，正在运行的会话置顶。点击任意一行打开独立窗口。关闭子窗口保留进程，手动会话可单独结束。只管理由本应用启动和恢复的终端。
 4. 如需从 GitHub 接单，在设置中填入派单仓库 owner/repo、方括号标记、允许派单的 GitHub 用户名、项目授权范围、轮询间隔、审查超时和目标仓库 Issues 读写 Token。可选启动时自动监听、任务开始自动打开终端。Token 使用系统加密存储，不会在设置中回显。
 5. 点击「开始监听」。显示「已连接」后可以新建任务或点击主窗口「导出 Skill」保存 SKILL.md。暂停接单并等待当前任务结束后才能修改设置。
@@ -20,7 +20,7 @@ Windows x64 桌面应用，用于管理 CodeAgent 交互终端和 GitHub Issue �
 
 ## 从旧版升级
 
-等待旧版任务结束并停止旧监听器。在「设置 → 导入旧配置」选择原来的 bridge.json，检查项目路径和作者，再输入 Token 并保存。旧 browser 开关现在控制执行窗口是否自动打开。之后无需维护 JSON 文件。
+等待旧版任务结束并停止旧监听器。在「设置 → 导入旧配置」选择原来的 bridge.json，旧版执行和审查入口会被忽略，检查项目目录和作者，再输入 Token 并保存。旧 browser 开关现在控制执行窗口是否自动打开。之后无需维护 JSON 文件。
 
 设置、加密凭据和会话连接信息保存在 Electron 用户数据目录下的 workspace.db。Issue 状态继续使用用户主目录 .codeagent-bridge 下按仓库和标记区分的 queue.db。沿用旧游标和排队任务。旧 Python 版已运行中的进程无法转交给桌面版，旧版在途记录标记为 legacy，不会重复下发。请勿并行启动旧监听器。桌面版使用本地 IPC，不再提供旧版 HTTP 控制端口或 send.py。旧源码可在 [迁移前版本](https://github.com/heibailinjie-sys/agent-kubernetes/tree/dd496a34b711949ce2c6ecf65dedfe7d26e250b4) 查看。
 

@@ -3,50 +3,9 @@ import { Terminal } from "@xterm/headless";
 import { createServer, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { spawn } from "node-pty";
-import { join, extname, isAbsolute } from "node:path";
-import { existsSync } from "node:fs";
+import { command, agentEnv } from "./codeagent";
 import { identify, Meta, toolHeader, Activity } from "./core";
 
-function command(input: string) {
-  if (process.platform !== "win32")
-    return { file: input || "codeagent", args: [] as string[] };
-  let file = input;
-  const paths = process.env.PATH?.split(";") || [];
-  if (!file)
-    for (const dir of paths) {
-      if (!isAbsolute(dir.replace(/"/g, ""))) continue;
-      const found = [".exe", ".cmd", ".bat", ".ps1"]
-        .map((x) => join(dir.replace(/"/g, ""), "codeagent" + x))
-        .find(existsSync);
-      if (found) {
-        file = found;
-        break;
-      }
-    }
-  if (!file) throw Error("未找到 CodeAgent，请在设置中选择执行入口");
-  switch (extname(file).toLowerCase()) {
-    case ".exe":
-      return { file, args: [] };
-    case ".ps1": {
-      const pwsh = paths
-        .map((d) => d.replace(/"/g, ""))
-        .filter(isAbsolute)
-        .map((d) => join(d, "pwsh.exe"))
-        .find(existsSync);
-      if (!pwsh) throw Error("未找到 pwsh.exe，请选择 .cmd 或 .exe 入口");
-      return { file: pwsh, args: ["-NoLogo", "-NoProfile", "-File", file] };
-    }
-    case ".cmd":
-    case ".bat":
-      if (/[%"\r\n]/.test(file)) throw Error("启动路径包含特殊字符");
-      return {
-        file: process.env.ComSpec || "cmd.exe",
-        args: '/d /v:off /s /c ""' + file + '""',
-      };
-    default:
-      throw Error("请选择 .exe、.cmd、.bat 或 .ps1");
-  }
-}
 async function start() {
   let boot = "";
   for await (const data of process.stdin) boot += data;
@@ -57,15 +16,8 @@ async function start() {
     rows: 42,
     scrollback: 0,
   });
-  const cmd = command(meta.entry);
-  const env = { ...process.env, TERM: "xterm-256color" } as NodeJS.ProcessEnv;
-  for (const key in env)
-    if (
-      /^(?:ELECTRON_RUN_AS_NODE|BRIDGE_GITHUB_TOKEN|GITHUB_TOKEN|GH_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|NODE_OPTIONS)$/i.test(
-        key,
-      )
-    )
-      delete env[key];
+  const cmd = await command(meta.entry);
+  const env = { ...agentEnv(), TERM: "xterm-256color" };
   const p = spawn(cmd.file, cmd.args, {
     cwd: meta.cwd,
     env,

@@ -11,8 +11,6 @@ export type Config = {
   project: string;
   scope: string;
   authors: string[];
-  agent: string;
-  review_agent: string;
   review_timeout: number;
   review_in: boolean;
   review_out: boolean;
@@ -30,8 +28,6 @@ export const defaults: Config = {
   project: "",
   scope: "",
   authors: [],
-  agent: "",
-  review_agent: "",
   review_timeout: 45,
   review_in: true,
   review_out: true,
@@ -50,7 +46,7 @@ export const requiredForWatch = {
   tag: "标题标记",
   authors: "允许派单的 GitHub 用户名",
   scope: "项目授权范围",
-  project: "项目目录",
+  project: "项目目录（CodeAgent 启动目录）",
   token: "GitHub Token",
 };
 export function missingForWatch(c: Config, hasToken: boolean) {
@@ -87,20 +83,12 @@ export function settings(input: any): Config {
     c.review_timeout > 600
   )
     throw Error("轮询间隔为 5–300 秒，审查超时为 5–600 秒");
-  for (const [label, p, folder] of [
-    ["项目", c.project, true],
-    ["执行入口", c.agent, false],
-    ["审查入口", (c.review_in || c.review_out) && c.review_agent, false],
-  ] as const) {
-    if (
-      p &&
-      (!isAbsolute(p) ||
-        !(folder
-          ? statSync(p, { throwIfNoEntry: false })?.isDirectory()
-          : statSync(p, { throwIfNoEntry: false })?.isFile()))
-    )
-      throw Error(label + "路径无效，请重新选择");
-  }
+  if (
+    c.project &&
+    (!isAbsolute(c.project) ||
+      !statSync(c.project, { throwIfNoEntry: false })?.isDirectory())
+  )
+    throw Error(requiredForWatch.project + "无效，请重新选择");
   return c;
 }
 export function parseIssue(issue: any, c: Config) {

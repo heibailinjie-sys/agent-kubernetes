@@ -1060,3 +1060,57 @@ test("closed issue found by list poll stops paused worker immediately", async ()
     rmSync(dir, { recursive: true });
   }
 });
+
+import { command, installation, parseVersion } from "./codeagent";
+test("保留项目目录，忽略旧执行和审查入口", () => {
+  const c = settings({ ...cfg, agent: "missing", review_agent: "other" });
+  assert.equal(c.project, cfg.project);
+  assert.ok(!("agent" in c || "review_agent" in c));
+  assert.ok(
+    missingForWatch(defaults, false).includes("项目目录（CodeAgent 启动目录）"),
+  );
+});
+test("CodeAgent 版本与 Windows 带空格的启动路径", async () => {
+  assert.equal(
+    parseVersion("\x1b[32mCodeAgent v1.2616.02\x1b[0m"),
+    "1.2616.02",
+  );
+  assert.throws(() => parseVersion("127.0.0.1"));
+  assert.throws(() => parseVersion("not installed"));
+  const path = "C:\\Program Files\\codeagent.cmd";
+  assert.equal(
+    (await command(path, true, true)).args,
+    '/d /v:off /s /c ""' + path + '" --version"',
+  );
+  assert.equal(
+    (await command(path, false, true)).args,
+    '/d /v:off /s /c ""' + path + '""',
+  );
+  assert.deepEqual((await command("codeagent.exe", true, true)).args, [
+    "--version",
+  ]);
+});
+test("失败后手动重试，设置、监听与多个会话只检测一次", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "codeagent test "));
+  try {
+    const check = installation(dir);
+    await assert.rejects(check(), /PATH/);
+    const win = process.platform === "win32";
+    const entry = join(dir, win ? "codeagent.cmd" : "codeagent");
+    writeFileSync(
+      entry,
+      win
+        ? '@echo off\r\nif not "%1"=="--version" exit /b 1\r\necho 1.2616.02 1>&2\r\n'
+        : '#!/bin/sh\n[ "$1" = --version ] || exit 1\necho 1.2616.02 >&2\n',
+      { mode: 0o755 },
+    );
+    await assert.rejects(check(), /PATH/);
+    const first = check(true);
+    assert.equal(check(), first);
+    assert.deepEqual(await first, { entry, version: "1.2616.02" });
+    rmSync(entry);
+    assert.equal(check(true), first);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

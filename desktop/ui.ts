@@ -128,8 +128,7 @@ function home() {
     el("repo").textContent = d.repo
       ? d.repo + "   " + d.tag
       : "尚未配置 GitHub 仓库";
-    el("path").textContent =
-      d.project || "选择工作目录，配置 CodeAgent 和 Issue 监听";
+    el("path").textContent = d.project || "选择项目目录，配置 Issue 监听";
     el("listener").className =
       "pill push " +
       (d.watch ? (d.message.includes("已连接") ? "green" : "amber") : "");
@@ -196,7 +195,8 @@ async function preferences() {
     `<label class="wide">${label}<span class="row"><input id="${k}" placeholder="${placeholder}"><button type="button" data-pick="${k}">浏览…</button></span></label>`;
   content.innerHTML = `<form id="prefs"><div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
  <section class="panel fields"><h2 class="wide">本地环境</h2>
- ${pathField("project", "项目目录", "选择 CodeAgent 工作目录")}${pathField("agent", "CodeAgent 入口", "留空从 PATH 查找 codeagent")}${pathField("review_agent", "审查入口", "留空沿用执行入口")}
+ ${pathField("project", "项目目录（CodeAgent 启动目录）", "选择 CodeAgent 工作目录")}
+ <div class="wide row"><small id="version" role="status">正在检测 CodeAgent…</small><button type="button" id="retry" style="display:none">重新检测</button></div>
  <label>审查超时（秒）<input type="number" min="5" max="600" id="review_timeout" required></label><label class="check"><input type="checkbox" id="browser">自动打开执行窗口</label></section>
  <section class="panel fields"><h2 class="wide">GitHub Issue 监听</h2>
  <label>仓库<input id="repo" placeholder="owner/repository"></label><label>标题标记<input id="tag" placeholder="[local-agent]"></label>
@@ -221,7 +221,7 @@ async function preferences() {
  <small class="wide" id="reviewHint"></small></section></div>
  <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
   const fields =
-    "repo tag project agent review_agent authors scope poll review_timeout auto browser show_thought debug review_in review_out prompt_in prompt_out".split(
+    "repo tag project authors scope poll review_timeout auto browser show_thought debug review_in review_out prompt_in prompt_out".split(
       " ",
     );
   const input = (k: string) => el(k) as HTMLInputElement;
@@ -232,6 +232,16 @@ async function preferences() {
       else f.value = k === "authors" ? c[k].join(", ") : c[k];
     }
   }
+  async function showVersion(retry = false) {
+    el("retry").style.display = "none";
+    el("version").textContent = "正在检测 CodeAgent…";
+    const result = await req("version", retry);
+    el("version").textContent =
+      result.error || "CodeAgent " + result.version + " · 执行和审查共用此版本";
+    el("retry").style.display = result.error ? "" : "none";
+  }
+  el("retry").onclick = () => void showVersion(true);
+  void showVersion();
   const data = await req("read");
   fill(data);
   for (const side of ["in", "out"]) {
