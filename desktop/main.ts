@@ -1,5 +1,6 @@
 import {
   app,
+  net,
   BrowserWindow,
   dialog,
   ipcMain,
@@ -217,7 +218,9 @@ function listen() {
   c = settings(c);
   const missing = missingForWatch(c, !!token);
   if (missing.length) throw Error("已保存的设置缺少 " + missing.join("、"));
-  bridge = new Bridge(c, token, home, sys);
+  bridge = new Bridge(c, token, home, sys, (url, init) =>
+    net.fetch(String(url), init),
+  );
   bridge.start();
   log("开始监听 " + c.repo);
 }

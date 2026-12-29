@@ -47,6 +47,26 @@ type Check = {
   refused?: boolean;
 };
 class RemoteError extends Error {}
+// Never log raw request errors: they may include the Authorization header.
+export function networkFailure(err: unknown) {
+  const e = err as Error | undefined;
+  const code =
+    e?.name === "TimeoutError"
+      ? "TIMEOUT"
+      : (e?.message?.match(/\bnet::(ERR_[A-Z0-9_]{1,60})\b/)?.[1] ?? "");
+  const hint = /PROXY|TUNNEL/.test(code)
+    ? "检查系统代理"
+    : /CERT|SSL|TLS/.test(code)
+      ? "检查证书信任链"
+      : /NAME_NOT_RESOLVED|DNS/.test(code)
+        ? "检查 DNS"
+        : /TIMEOUT|TIMED_OUT/.test(code)
+          ? "连接超时"
+          : /REDIRECT/.test(code)
+            ? "请求被重定向"
+            : "检查网络和系统代理";
+  return "GitHub " + hint + (code ? " · " + code : "");
+}
 class Closed extends Error {}
 export class Queue {
   db: DatabaseSync;
@@ -166,6 +186,8 @@ export class Bridge {
         {
           method,
           redirect: "error",
+          credentials: "omit",
+          cache: "no-store",
           headers: {
             Authorization: "Bearer " + this.token,
             Accept: "application/vnd.github+json",
@@ -175,8 +197,8 @@ export class Bridge {
           signal: AbortSignal.timeout(20000),
         },
       );
-    } catch {
-      throw new RemoteError("GitHub 网络异常");
+    } catch (e) {
+      throw new RemoteError(networkFailure(e));
     }
     if (!r.ok) {
       if (
@@ -188,13 +210,15 @@ export class Bridge {
           Date.now() + Number(r.headers.get("retry-after") || 60) * 1000,
           Number(r.headers.get("x-ratelimit-reset") || 0) * 1000,
         );
-      if (
-        this.paused > Date.now() ||
-        r.status >= 500 ||
-        r.status === 401 ||
-        r.status === 403
-      )
-        throw new RemoteError("GitHub HTTP " + r.status + "，请检查凭据或限流");
+      const status = "GitHub HTTP " + r.status;
+      if (this.paused > Date.now())
+        throw new RemoteError(status + "，等待限流恢复");
+      if (r.status === 401) throw new RemoteError(status + "，请检查 Token");
+      if (r.status === 403)
+        throw new RemoteError(status + "，检查仓库权限或访问限制");
+      if (r.status === 407) throw new RemoteError(status + "，代理需要认证");
+      if (r.status >= 500) throw new RemoteError(status + "，服务或网关异常");
+      if (r.status === 404) throw Error(status + "，检查仓库名及访问权限");
       throw Error("GitHub HTTP " + r.status);
     }
     try {
@@ -246,7 +270,9 @@ export class Bridge {
         try {
           await this.poll();
         } catch (e) {
-          this.message = String(e);
+          const message = e instanceof Error ? e.message : String(e);
+          if (this.message !== message) this.sys.log(message);
+          this.message = message;
         }
         this.nextTime = Date.now() + this.cfg.poll * 1000;
       }

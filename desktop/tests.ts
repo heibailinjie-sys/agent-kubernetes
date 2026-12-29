@@ -16,7 +16,7 @@ import {
   sleep,
   hash,
 } from "./core";
-import { Bridge, Queue, System } from "./bridge";
+import { networkFailure, Bridge, Queue, System } from "./bridge";
 import { Agent, metadata } from "./agents";
 const cfg = {
   ...defaults,
@@ -252,4 +252,22 @@ test("closing an Issue cancels work during independent review", async () => {
   );
   b.queue.db.close();
   rmSync(dir, { recursive: true });
+});
+
+test("GitHub diagnostics classify network errors without exposing request data", () => {
+  for (const [code, label] of [
+    ["ERR_NAME_NOT_RESOLVED", "DNS"],
+    ["ERR_PROXY_CONNECTION_FAILED", "代理"],
+    ["ERR_CERT_AUTHORITY_INVALID", "证书"],
+    ["ERR_CONNECTION_TIMED_OUT", "超时"],
+  ]) {
+    const msg = networkFailure(new Error("net::" + code + " Bearer sensitive"));
+    assert.ok(msg.includes(label) && msg.includes(code));
+    assert.ok(!msg.includes("sensitive"));
+  }
+  assert.ok(
+    !networkFailure(new Error("invalid header Bearer sensitive")).includes(
+      "sensitive",
+    ),
+  );
 });
