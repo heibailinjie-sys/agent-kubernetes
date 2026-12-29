@@ -87,14 +87,6 @@ function remember() {
     ),
   );
 }
-function isLocalSession(key: string) {
-  const agent = agents.get(key);
-  if (!agent) return false;
-  const profile = profiles.find(
-    (p) => p.id === (agent.meta.profile || "default"),
-  );
-  return !!profile && !profile.remote;
-}
 function open(key: string) {
   const terminal = agents.get(key);
   if (terminal && !terminal.state.pid)
@@ -139,7 +131,7 @@ function open(key: string) {
   w.on("closed", () => windows.delete(key));
   const show = () => {
     if (w.isDestroyed()) return;
-    if (isLocalSession(key)) w.maximize();
+    if (terminal) w.maximize();
     w.show();
   };
   let failed = false;
@@ -546,7 +538,7 @@ function setup() {
               "Debug 快照会将当前可见终端文本附到任务回帖，可能包含敏感信息。",
             next.show_thought &&
               !prev.show_thought &&
-              "进度回帖会包含可见的 Thought 摘录。",
+              "进度回帖会包含最新可见 Thought 全文和历史摘要。",
             !next.review_in &&
               prev.review_in &&
               "关闭入站审查后，符合派单规则的任务会直接执行。",
@@ -632,11 +624,15 @@ function setup() {
     }
     const a = agents.get(key);
     if (!a) throw Error("会话已结束");
+    if (op === "maximize") {
+      if (w.isMaximized()) w.unmaximize();
+      else w.maximize();
+      return;
+    }
     if (op === "snapshot")
       return {
         status: a.publicInfo(),
         data: a.history,
-        localSession: isLocalSession(key),
       };
     if (
       op === "input" &&

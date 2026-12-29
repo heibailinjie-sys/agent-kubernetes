@@ -44,7 +44,8 @@ type Check = {
   folder?: string;
   id?: string;
   started?: number;
-  minute?: number;
+  minute?: number; // Legacy checkpoint
+  reportedSeconds?: number;
   controlId?: number;
   paused?: boolean;
   hadTakeover?: boolean;
@@ -889,7 +890,6 @@ export class Bridge {
           );
         };
         let finish = 0,
-          last = 0,
           report: Promise<void> | undefined,
           observed = !!cp.hadTakeover,
           lastManual = false,
@@ -942,7 +942,8 @@ export class Bridge {
           if (cp.paused && worker.state.phase === "running")
             save({ paused: false });
           const elapsed = Date.now() - cp.started!,
-            minute = Math.floor(elapsed / 60000);
+            interval = c.progress_interval,
+            seconds = Math.floor(elapsed / (interval * 1000)) * interval;
           if (worker.state.phase === "running") observed = true;
           if (
             !observed &&
@@ -977,31 +978,42 @@ export class Bridge {
             finish = 0;
             retryResult = 0;
           }
-          if (observed && minute > Math.max(cp.minute || 0, last) && !report) {
-            last = minute;
+          if (
+            observed &&
+            seconds > (cp.reportedSeconds ?? (cp.minute || 0) * 60) &&
+            !report
+          ) {
+            const elapsedLabel =
+              seconds % 60 === 0 ? seconds / 60 + " 分钟" : seconds + " 秒";
             const actions = worker.state.actions || [];
             const statusOnly = worker.state.manual || !!retryResult;
             const summary = statusOnly
               ? "**进度 · " +
-                minute +
-                " 分钟**\n\n终端状态 · " +
+                elapsedLabel +
+                "**\n\n终端状态 · " +
                 (worker.state.manual ? "人工接管中" : "程序控制") +
                 " · " +
                 (retryResult
                   ? "当前对话已结束，等待任务 final.md"
                   : worker.state.label)
               : progressReport(
-                  minute,
+                  elapsedLabel,
                   worker.state,
                   cp.toolSeq || 0,
                   c.show_thought,
                 );
-            save({ minute });
+            save({ reportedSeconds: seconds });
             report = (async () => {
               await flushNotice();
               let body: string;
               try {
-                body = await this.review(n, "out", summary, signal);
+                const reviewed: string[] = [];
+                const safe = this.token
+                  ? summary.replaceAll(this.token, "[已脱敏]")
+                  : summary;
+                for (const part of pieces(safe))
+                  reviewed.push(await this.review(n, "out", part, signal));
+                body = reviewed.join("");
                 if (!statusOnly)
                   body += await this.debugAttachment(n, worker, signal);
               } catch (e) {
@@ -1010,11 +1022,11 @@ export class Bridge {
                 save({
                   notice:
                     "第 " +
-                    minute +
-                    " 分钟进度审查失败，本轮内容未发布，任务继续。\n\n<!-- codeagent:" +
+                    elapsedLabel +
+                    "进度审查失败，本轮内容未发布，任务继续。\n\n<!-- codeagent:" +
                     cp.run +
                     ":progress-failed-" +
-                    minute +
+                    seconds +
                     " -->",
                   toolSeq: actions.at(-1)?.seq ?? cp.toolSeq,
                 });

@@ -354,6 +354,11 @@ async function preferences() {
       "在宿主机运行 docker ps，填写目标容器的 NAMES 列。容器需已启动。",
       "decode-lab",
     ],
+    progress_interval: [
+      "进度上报间隔（秒）",
+      "每隔多少秒将运行进度回帖到任务 Issue。可填 10–3600 秒，默认 60 秒。不影响接单轮询、心跳或最终回帖。频繁上报会增加 GitHub 请求和出站审查次数。",
+      "填 30 表示每 30 秒上报一次。",
+    ],
     poll: [
       "轮询间隔（秒）",
       "每隔多少秒检查 GitHub 上的新任务和更新。可填 5 到 300 的整数，间隔越短，请求越频繁。",
@@ -394,7 +399,7 @@ async function preferences() {
     [
       "show_thought",
       "Thought 摘录",
-      "新任务自动展开 Ctrl+O，向 GitHub 进度评论发送最多 320 字符的可见 Thought，可能包含内部信息。",
+      "按顺序回传可见 Thought 和工具摘要。历史每条一行，最新一条保留终端可见全文，可能包含内部信息。关闭后只报告状态和工具摘要。",
     ],
     [
       "debug",
@@ -448,6 +453,7 @@ async function preferences() {
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
  <details class="panel common">
    <summary>执行、进度与审查 <span>仅对当前 Agent 生效</span></summary>
+   ${field("progress_interval", '<input id="progress_interval" type="number" min="10" max="3600" step="1" required>')}
    ${options.map(([key, label, hint]) => `<label class="check"><input type="checkbox" id="${key}"><span><b>${label}</b><small>${hint}</small></span></label>`).join("")}
  </details>
  <section class="panel fields"><h2 class="wide">独立审查</h2>
@@ -495,7 +501,7 @@ async function preferences() {
     };
   }
   const fields =
-    "repo tag project authors scope poll review_timeout auto prompt_in prompt_out"
+    "repo tag project authors scope poll progress_interval review_timeout auto prompt_in prompt_out"
       .split(" ")
       .concat(options.map(([key]) => key));
   const input = (k: string) => el(k) as HTMLInputElement;
@@ -847,13 +853,12 @@ async function terminalWindow() {
   }
   desk.frames((m) => (buffering ? early.push(m) : receive(m)));
   const initial = await req("snapshot");
-  const local = !!initial.localSession;
   let zoom: number | undefined;
-  if (local) {
-    content.classList.add("local-session");
+  {
+    content.classList.add("session-view");
     el("dims").insertAdjacentHTML(
       "afterend",
-      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button></div>',
+      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button><button id="maximize" title="最大化或还原当前会话窗口" aria-label="最大化或还原当前会话窗口">⛶ 最大化 / 还原</button></div>',
     );
     const adjust = (step: number) => {
       zoom = step
@@ -861,6 +866,7 @@ async function terminalWindow() {
         : undefined;
       fitTerm();
     };
+    el("maximize").onclick = () => req("maximize");
     el("smaller").onclick = () => adjust(-1);
     el("larger").onclick = () => adjust(1);
     el("autoFit").onclick = () => adjust(0);
@@ -874,7 +880,7 @@ async function terminalWindow() {
     if (state.manual && !state.closed) key(text);
   });
   function fitTerm() {
-    if (local && state.role !== "manual") {
+    if (state.role !== "manual") {
       // Keep the PTY grid unchanged so viewing cannot reflow the agent's prompts.
       const box = el("screen");
       const grid = box.querySelector(".xterm-screen") as HTMLElement;
@@ -894,22 +900,12 @@ async function terminalWindow() {
         term.options.fontSize = lo;
       } else term.options.fontSize = zoom;
       term.element.style.width = grid.offsetWidth + 18 + "px";
-    } else if (state.role !== "manual") {
-      term.resize(state.cols, state.rows);
-      term.options.fontSize = Math.max(
-        8,
-        Math.min(
-          14,
-          Math.floor(el("screen").clientWidth / (state.cols * 0.64)),
-          Math.floor(el("screen").clientHeight / (state.rows * 1.5)),
-        ),
-      );
     } else {
-      if (local) term.options.fontSize = zoom ?? 16;
+      term.options.fontSize = zoom ?? 16;
       fit.fit();
       if (!state.closed) input("resize", { cols: term.cols, rows: term.rows });
     }
-    if (local) {
+    {
       el("point").textContent = term.options.fontSize + " px";
       (el("smaller") as HTMLButtonElement).disabled =
         term.options.fontSize <= 8;

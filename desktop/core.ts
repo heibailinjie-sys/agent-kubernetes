@@ -21,6 +21,7 @@ export type Config = {
   browser: boolean;
   auto: boolean;
   poll: number;
+  progress_interval: number;
 };
 export const defaults: Config = {
   repo: "",
@@ -40,6 +41,7 @@ export const defaults: Config = {
   browser: true,
   auto: false,
   poll: 10,
+  progress_interval: 60,
 };
 // Restore each profile without requiring its project directory to be mounted.
 export function restoreConfig(saved?: Partial<Config>): Config {
@@ -57,6 +59,7 @@ export function profileTemplate(c: Config) {
     authors: [...c.authors],
     scope: c.scope,
     poll: c.poll,
+    progress_interval: c.progress_interval,
     review_timeout: c.review_timeout,
     review_in: c.review_in,
     review_out: c.review_out,
@@ -99,6 +102,12 @@ export function settings(input: any, remote = false): Config {
     throw Error("仓库格式为 owner/repository");
   if (c.tag && !/^\[[\w.-]+\]$/.test(c.tag))
     throw Error("标记需含方括号，如 [local-agent]");
+  if (
+    !Number.isInteger(c.progress_interval) ||
+    c.progress_interval < 10 ||
+    c.progress_interval > 3600
+  )
+    throw Error("进度上报间隔为 10–3600 秒的整数");
   if (
     !Number.isInteger(c.poll) ||
     c.poll < 5 ||
@@ -323,8 +332,8 @@ export type Status = ReturnType<typeof identify> & {
   manual: boolean;
   pid: number;
   tools: string[];
-  actions?: { seq: number; detail: string; at?: number }[];
-  latest?: { text: string; at: number };
+  actions?: { seq: number; detail: string; at?: number; thought?: boolean }[];
+  latest?: { text: string; at: number; seq?: number };
   changes: string[];
   cols: number;
   rows: number;
@@ -399,10 +408,58 @@ export function decision(
   return lines.join("\n");
 }
 
-// Only extract a tool header. Never forward screen lines, command arguments or tool output.
+// Summarize allowlisted actions, never copy shell strings or stdout.
+function shellSummary(args: string) {
+  const cmd = args.match(
+    /^(git (?:status|diff|log|show|grep|pull|checkout|rev-parse)|npm (?:test|run|ci|install)|sleep|Start-Sleep|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path|docker|bash|sh|cmake|make|codeagent|pip|tail|head|cp|mkdir|tar)\b/i,
+  )?.[1];
+  if (!cmd) return "";
+  const parts = [cmd];
+  if (/^python/i.test(cmd)) {
+    const script = args.match(
+      /^python3?\s+(?:-[ISBu]+\s+)*["']?(?:[\w.:/\\-]*[/\\])?([\w.-]+\.py)\b/i,
+    )?.[1];
+    if (script) parts.push(script);
+    else if (/^python3?\s+-c\b/.test(args)) parts.push("-c …");
+    else {
+      const module = args.match(
+        /^python3?\s+-m\s+(pytest|pip|unittest)\b/,
+      )?.[1];
+      if (module) parts.push("-m " + module);
+    }
+  }
+  const docker = args.match(
+    /\bdocker\s+(exec|cp|ps|logs|inspect|start|stop|run|build)\b/i,
+  );
+  if (docker && (cmd === "docker" || parts[1] === "remote_exec.py")) {
+    if (cmd !== "docker") parts.push("→ docker");
+    parts.push(docker[1]);
+    if (docker[1] === "exec") {
+      const inner = args
+        .slice((docker.index || 0) + docker[0].length)
+        .match(
+          /\b(codeagent\s+(?:--?version)|bash|sh|python3?|pytest|tail|ls|cat|grep|tar)\b/i,
+        );
+      if (inner) parts.push("… " + inner[1]);
+    }
+  }
+  if (cmd === "codeagent" || cmd === "ls") {
+    const flag = args.match(
+      cmd === "ls"
+        ? /^ls\s+(-[alhtrSdF]+)(?=[\s)]|$)/
+        : /^codeagent\s+(--?version|-v)(?=[\s)]|$)/,
+    )?.[1];
+    if (flag) parts.push(flag);
+  }
+  if (/^(?:sleep|Start-Sleep)$/i.test(cmd)) {
+    const seconds = args.match(/\s+(\d{1,5}(?:\.\d+)?)(?=[\s)]|$)/);
+    if (seconds) parts.push(seconds[1] + "s");
+  }
+  return parts.join(" ");
+}
 export function toolHeader(line: string) {
   const match = line.match(
-    /^\s*[▸▾✦✧→●\s]+(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/,
+    /^\s*[▸▾✦✧→●][▸▾✦✧→●\s]*(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/,
   );
   if (!match) return;
   const [, name, tail] = match;
@@ -416,10 +473,7 @@ export function toolHeader(line: string) {
         /^(?:[\w.:/\\-]*[/\\])?([\w.-]+\.(?:md|py|ts|tsx|js|cpp|cc|hpp|h|json|csv|txt|sh|yaml|yml|toml|db))(?=[\s)"'\x60,]|$)/i,
       )?.[1] || "";
   } else if (/^(Bash|PowerShell)$/.test(name)) {
-    target =
-      args.match(
-        /^(git (?:status|diff|log|show|grep)|npm (?:test|run|ci)|sleep|Start-Sleep|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path)\b/i,
-      )?.[1] || "";
+    target = shellSummary(args);
   }
   const duration = tail.match(
     /\s(\d{1,5}(?:\.\d{1,3})?m?s)\s+\[(?:Expand|Collapse)/,
@@ -432,30 +486,37 @@ export function toolHeader(line: string) {
   };
 }
 // Read only explicit, visible CodeAgent UI blocks in the conversation column.
-const thoughtHeader = /^\s*([▸▾])\s*(?:[✧✦]\s*)?(?:Thought|思考)[:：]\s*(.*)$/i;
+const thoughtHeader =
+  /^\s*(?:▸\s*)?([▸▾])\s*(?:[✧✦]\s*)?(?:Thought|思考)[:：]\s*(?:(?:Thought|思考)[:：]\s*)?(.*)$/i;
 export function visibleActivity(lines: string[]) {
   const start = lines.findLastIndex((l) => thoughtHeader.test(l));
   if (start < 0) return;
+  return thoughtAt(lines, start);
+}
+function thoughtAt(lines: string[], start: number) {
   const [, arrow, title] = lines[start].match(thoughtHeader)!;
   const expanded = arrow === "▾" || /\[Collapse Ctrl\+O\]/i.test(title);
+  const head = title
+    .replace(
+      /\s*(?:(?:\d+(?:\.\d+)?m?s\s*)+)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i,
+      "",
+    )
+    .trim();
   const tail: string[] = [];
+  const unindented = /^(?:▸\s*)?▾/.test(lines[start]);
   if (expanded) {
     for (const line of lines.slice(start + 1)) {
       if (!line.trim()) continue;
       if (
-        !/^ {3,}\S/.test(line) ||
-        /^\s*(?:[▸▾✦✧→●│╭┃❖⠁-⣿]|Running…|Interrupt esc|\[Expand)/.test(line)
+        (!unindented && !/^ {3,}\S/.test(line)) ||
+        /^\s*(?:[▸▾✦✧→●│╭╰┃❖↑✕⠁-⣿]|Recalled \d+ memory|Saved \d+ memory|Running…|Interrupt esc|\[Expand)/.test(
+          line,
+        )
       )
         break;
       tail.push(line.trim());
     }
   }
-  const head = title
-    .replace(
-      /\s*(?:(?:\d+(?:\.\d+)?[ms]\s*)+)?(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i,
-      "",
-    )
-    .trim();
   // Drop subsequent wrapped rows if a credential is detected mid-block.
   const clean: string[] = [];
   for (const row of tail.length ? tail : [head]) {
@@ -466,10 +527,12 @@ export function visibleActivity(lines: string[]) {
     }
     clean.push(safe);
   }
-  const excerpt = scrub(clean.join(" ")).trim();
+  const excerpt = scrub(clean.join("\n")).trim();
   return {
     expand: !expanded && /\[Expand Ctrl\+O\]/i.test(title),
-    excerpt: excerpt.length > 320 ? "…" + excerpt.slice(-319) : excerpt,
+    excerpt,
+    head: head.replace(/…$/, "").trim(),
+    expanded,
   };
 }
 export class Activity {
@@ -477,22 +540,84 @@ export class Activity {
   latest?: Status["latest"];
   private seq = 0;
   private expanded = false;
-  private visible = new Set<string>();
+  private visible: { key: string; seq: number }[] = [];
   capture(lines: string[], allowThought: boolean, now = Date.now()) {
-    const current = new Set<string>();
-    for (const l of lines) {
-      const tool = toolHeader(l);
-      if (!tool || current.has(tool.detail)) continue;
-      current.add(tool.detail);
-      if (this.visible.has(tool.detail)) continue;
-      this.actions.push({ seq: ++this.seq, detail: tool.detail, at: now });
-      if (this.actions.length > 40) this.actions.shift();
+    const events: {
+      key: string;
+      detail: string;
+      thought?: boolean;
+      full?: string;
+      expanded?: boolean;
+    }[] = [];
+    let view: ReturnType<typeof thoughtAt> | undefined;
+    for (const [i, line] of lines.entries()) {
+      if (allowThought && thoughtHeader.test(line)) {
+        view = thoughtAt(lines, i);
+        if (view.excerpt)
+          events.push({
+            key: "T:" + view.head,
+            thought: true,
+            detail: oneLine(view.excerpt),
+            full: view.excerpt,
+            expanded: view.expanded,
+          });
+        continue;
+      }
+      const tool = toolHeader(line);
+      if (tool)
+        events.push({
+          key: "A:" + tool.detail.replace(/ · [\d.]+m?s$/, ""),
+          detail: tool.detail,
+        });
     }
-    this.visible = current;
+    // Match overlapping rows across TUI redraws. Two identical calls in the
+    // same frame remain distinct, and streaming the same block updates in place.
+    if (events.length) {
+      const prev = this.visible;
+      let overlap = Math.min(prev.length, events.length);
+      while (
+        overlap &&
+        !prev.slice(-overlap).every(({ key }, i) => {
+          const next = events[i].key;
+          return (
+            key === next ||
+            (key.startsWith("T:") &&
+              (key.startsWith(next) || next.startsWith(key)))
+          );
+        })
+      )
+        overlap--;
+      this.visible = events.map((event, i) => {
+        const matched =
+          i < overlap ? prev[prev.length - overlap + i] : undefined;
+        const seq = matched?.seq ?? ++this.seq;
+        const old = matched && this.actions.find((a) => a.seq === seq);
+        if (!matched)
+          this.actions.push({
+            seq,
+            detail: event.detail,
+            at: now,
+            thought: event.thought,
+          });
+        else if (
+          old &&
+          (event.expanded || event.detail.length > old.detail.length)
+        )
+          old.detail = event.detail;
+        if (
+          event.full &&
+          (seq > (this.latest?.seq ?? 0) ||
+            (seq === this.latest?.seq &&
+              event.full !== this.latest.text &&
+              (event.expanded || event.full.length > this.latest.text.length)))
+        ) {
+          this.latest = { seq, text: event.full, at: now };
+        }
+        return { key: event.key, seq };
+      });
+      this.actions = this.actions.slice(-100);
+    }
     if (!allowThought) return false;
-    const view = visibleActivity(lines);
-    if (view?.excerpt && view.excerpt !== this.latest?.text)
-      this.latest = { text: view.excerpt, at: now };
     if (
       view?.expand &&
       !this.expanded &&
@@ -506,8 +631,12 @@ export class Activity {
     return false;
   }
 }
+function oneLine(text: string) {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > 110 ? line.slice(0, 109) + "…" : line;
+}
 export function progressReport(
-  minute: number,
+  elapsed: string,
   state: Status,
   after: number,
   includeThought: boolean,
@@ -515,14 +644,12 @@ export function progressReport(
 ) {
   const age = (at: number) =>
     Math.max(0, Math.floor((now - at) / 1000)) + " 秒前";
-  const actions = state.actions || [];
-  const recent = actions.filter((a) => a.seq > after);
-  const details = [...new Set(recent.map((a) => a.detail))]
-    .filter((d) => !recent.some((a) => a.detail.startsWith(d + " · ")))
-    .slice(-10);
-  const last = actions.at(-1);
+  const latest = includeThought ? state.latest : undefined;
+  const rows = (state.actions || []).filter(
+    (a) => a.seq > after && (!a.thought || includeThought),
+  );
   const parts = [
-    "**进度 · " + minute + " 分钟**",
+    "**进度 · " + elapsed + "**",
     [
       "终端状态",
       state.label,
@@ -532,34 +659,28 @@ export function progressReport(
       .filter(Boolean)
       .join(" · "),
   ];
-  if (includeThought && state.latest) {
-    parts.push(
-      "**最近可见的 Thought 片段**（" +
-        age(state.latest.at) +
-        "）\n\n    " +
-        scrub(state.latest.text)
-          .replace(/[\r\n]+/g, " ")
-          .slice(-320),
-    );
+  const timeline: string[] = [];
+  const full = () => {
+    if (!latest) return;
+    timeline.push("▾ Thought（" + age(latest.at) + "）");
+    for (const line of scrub(latest.text).split(/\r?\n/))
+      timeline.push("  " + line);
+  };
+  // Older hosts only report the latest excerpt separately.
+  const recent = rows.slice(-40);
+  if (rows.length > recent.length) timeline.push("… 仅列出最近 40 条活动");
+  if (latest && !recent.some((a) => a.seq === latest.seq)) full();
+  for (const action of recent) {
+    if (action.thought && action.seq === latest?.seq) full();
+    else
+      timeline.push(
+        (action.thought ? "▸ Thought: " : "▸ ✦ ") +
+          oneLine(scrub(action.detail)),
+      );
   }
-  if (details.length)
-    parts.push("**本轮工具操作**\n" + details.map((d) => "- " + d).join("\n"));
-  else
-    parts.push(
-      "本轮未识别到新工具操作。" +
-        (last
-          ? "最近一次为 " +
-            last.detail +
-            (last.at ? "（" + age(last.at) + "）" : "")
-          : state.tools.length
-            ? "累计观测工具 " + state.tools.join("、")
-            : ""),
-    );
-  if (
-    !details.length &&
-    (!includeThought || !state.latest || now - state.latest.at >= 60000)
-  )
-    parts.push("本分钟未观测到新的步骤，终端状态可能没有变化。");
+  if (timeline.length)
+    parts.push(timeline.map((line) => "    " + line).join("\n"));
+  if (!rows.length) parts.push("本轮未观测到新的步骤，终端状态可能没有变化。");
   return scrub(parts.join("\n\n"));
 }
 

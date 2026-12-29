@@ -755,24 +755,24 @@ body:has(#guide[open]) {
   overflow-wrap: anywhere;
 }
 
-.local-session .termgrid {
+.session-view .termgrid {
   padding: 10px;
   gap: 10px;
-  grid-template-rows: minmax(0,1fr);
+  grid-template-rows: minmax(0, 1fr);
 }
-.local-session #screen {
+.session-view #screen {
   padding: 0;
   overflow: auto;
 }
-.local-session .compose.inactive { display: none; }
-.local-session .note { padding: 8px 14px; }
-.local-session .darkbar { padding: 7px 12px; }
-.local-session #model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.local-session #dims, .term-zoom { flex-shrink: 0; }
+.session-view .compose.inactive { display: none; }
+.session-view .note { padding: 8px 14px; }
+.session-view .darkbar { padding: 7px 12px; }
+.session-view #model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-view #dims, .term-zoom { flex-shrink: 0; }
 .term-zoom { display: flex; align-items: center; gap: 5px; }
 .term-zoom button {
-  height: 28px;
-  padding: 0 8px;
+  height: 32px;
+  padding: 0 10px;
   border: 1px solid #48556d;
   border-radius: 6px;
   color: #e6efff;
@@ -781,3 +781,10 @@ body:has(#guide[open]) {
 }
 .term-zoom button:hover, .term-zoom button[aria-pressed="true"] { background: #39517b; }
 .term-zoom #point { min-width: 36px; text-align: center; }
+
+.common .help-field { margin-top: 16px; max-width: 320px; }
+.term-zoom #larger, .term-zoom #smaller { font-size: 19px; font-weight: 600; min-width: 34px; }
+.term-zoom #maximize { background: #345cc4; color: white; }
+.term-zoom #maximize:hover { background: #4374ed; }
+.session-view .darkbar { flex-wrap: wrap; }
+.session-view #model { max-width: 40%; }

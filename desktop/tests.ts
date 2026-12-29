@@ -67,14 +67,22 @@ test("Windows 终端启动检查定位缺失或空的 ICU 文件，区分普通�
 test(
   "终端宿主提前退出时立即报错，无需等完整连接超时",
   { timeout: 6000 },
-  async () => {
+  async (t) => {
+    // POSIX PTYs can accept a missing executable and fail asynchronously.
+    // Exit the host itself before it can create a socket.
+    const child = require("node:child_process");
+    const spawn = child.spawn;
+    t.mock.method(
+      child,
+      "spawn",
+      (file: string, _args: string[], options: unknown) =>
+        spawn(file, ["-e", "process.exit(17)"], options),
+    );
     const a = new Agent(
       metadata("manual", 0, "bad executable", tmpdir()),
       () => {},
     );
-    await assert.rejects(
-      a.connect(join(tmpdir(), "missing-" + uid() + ".exe")),
-    );
+    await assert.rejects(a.connect("codeagent"), /退出码 17/);
   },
 );
 const cfg = {
@@ -532,12 +540,67 @@ test("review toggles independently route requests and keep local redaction", asy
     rmSync(dir, { recursive: true });
   }
 });
+test("进度间隔独立于接单轮询，旧配置默认 60 秒", () => {
+  assert.equal(restoreConfig({ poll: 15 }).progress_interval, 60);
+  for (const seconds of [10, 30, 90, 3600])
+    assert.equal(
+      settings({ ...cfg, progress_interval: seconds }).progress_interval,
+      seconds,
+    );
+  for (const seconds of [0, 9, 12.5, 3601])
+    assert.throws(
+      () => settings({ ...cfg, progress_interval: seconds }),
+      /进度上报间隔/,
+    );
+});
+test("按时间交错显示终端活动，历史单行、最新可见段落完整，重复工具分开", () => {
+  const a = new Activity();
+  const long = "step " + "x".repeat(480);
+  const lines = [
+    "▸Thought: " + long,
+    '▸✦ Bash (python .cac/remote_exec.py vm2 "docker cp /private target")',
+    "▸Thought: test",
+    '▸✦ Bash (python .cac/remote_exec.py vm2 "docker exec -d instance sh -c …")',
+    '▸✦ Bash (python .cac/remote_exec.py vm2 "docker exec -d instance sh -c …")',
+    "▸ ▾Thought: Thought: verify…",
+    "   verify " + long,
+    "   next row",
+    "   ▸ Read file.md",
+    "   private output",
+  ];
+  a.capture(lines, true, 1000);
+  a.capture(lines, true, 1500);
+  assert.equal(a.actions.length, 7);
+  const state = new Agent(metadata("worker", 3, "demo", tmpdir()), () => {})
+    .state;
+  Object.assign(state, { actions: a.actions, latest: a.latest });
+  const summary = progressReport("30 秒", state, 0, true, 4000);
+  assert.match(
+    summary,
+    /30 秒.*Thought: step.*remote_exec\.py → docker cp.*Thought: test.*docker exec … sh.*verify.*next row.*file.md/s,
+  );
+  assert.equal(summary.split(long).length, 2);
+  assert.equal(summary.split("docker exec").length, 3);
+  assert.doesNotMatch(summary, /private|vm2|instance/);
+  assert.doesNotMatch(
+    progressReport("30 秒", state, 0, false),
+    /Thought|verify|step/,
+  );
+  a.capture([...lines.slice(3), "▸ Bash (sleep 5)"], true, 2000);
+  assert.equal(a.actions.length, 8);
+  assert.match(a.actions.at(-1)!.detail, /sleep 5s/);
+});
 test("progress summarizes new public steps and only safe terminal headers", () => {
+  assert.equal(toolHeader("    Read output.txt"), undefined);
+  assert.equal(
+    toolHeader("▸ Bash (codeagent -version)")?.detail,
+    "Bash · codeagent -version",
+  );
   assert.equal(toolHeader("   ▸ Thought: Read private.md"), undefined);
   assert.equal(
     toolHeader('   ▸ ✦ Bash (ls -la "C:/Users/name")    2.1s   [Expand Ctrl+O]')
       ?.detail,
-    "Bash · ls · 2.1s",
+    "Bash · ls -la · 2.1s",
   );
   assert.equal(
     toolHeader('   ▸ Glob "**/*" in C:/Users/name')?.detail,
@@ -567,23 +630,26 @@ test("visible CodeAgent activity expands once, respects opt-out, isolates tool a
   const state = new Agent(metadata("worker", 3, "demo", tmpdir()), () => {})
     .state;
   Object.assign(state, { actions: a.actions, latest: a.latest });
-  const text = progressReport(1, state, 0, true, 61000);
+  const text = progressReport("1 分钟", state, 0, true, 61000);
   assert.match(text, /sample status/);
   assert.match(text, /60 秒前/);
-  assert.match(text, /Bash · ls · 2.1s/);
+  assert.match(text, /Bash · ls -la · 2.1s/);
   assert.doesNotMatch(text, /hidden|tool output|private/);
-  assert.doesNotMatch(progressReport(1, state, 0, false), /sample status/);
+  assert.doesNotMatch(
+    progressReport("1 分钟", state, 0, false),
+    /sample status/,
+  );
   assert.equal(visibleActivity([" ▸ Read example.py"]), undefined);
   assert.equal(
     visibleActivity([" ▸ Thought: " + "a".repeat(400)])?.excerpt.length,
-    320,
+    400,
   );
   const b = new Activity();
   assert.equal(b.capture(lines, true), false);
   assert.equal(b.capture(compact, true), false);
 });
 test(
-  "resumed worker posts only new operations and redacts progress and final with both AI checks off",
+  "30 秒进度独立触发，保留新操作，脱敏并发送最终答复",
   { timeout: 8000 },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ak-progress-"));
@@ -600,7 +666,7 @@ test(
     worker.state.latest = { text: "读取文档完成", at: Date.now() };
     writeFileSync(join(dir, "final.md"), "AK29-R7\npassword=hidden");
     const b = new Bridge(
-      { ...cfg, review_in: false, review_out: false },
+      { ...cfg, progress_interval: 30, review_in: false, review_out: false },
       "",
       dir,
       { ...sys, find: () => worker },
@@ -618,7 +684,7 @@ test(
     try {
       b.queue.save(3, {
         phase: "active",
-        started: Date.now() - 61000,
+        started: Date.now() - 31000,
 
         toolSeq: 1,
         id: worker.meta.id,
@@ -626,6 +692,7 @@ test(
       });
       await b.execute(3, "v1");
       assert.equal(messages.length, 2);
+      assert.match(messages[0], /进度 · 30 秒/);
       assert.match(messages[0], /读取文档完成/);
       assert.match(messages[0], /Read · README.md/);
       assert.match(messages[1], /AK29-R7/);
@@ -822,6 +889,7 @@ test(
 
 function checkDispatchRules(doc: string) {
   assert.match(doc, /什么时候需要本地 Agent/);
+  assert.match(doc, /每 60 秒上报进度/);
   assert.match(doc, /派单后必须持续跟踪/);
   assert.match(doc, /sleep.*60 秒.*所有未结束/);
   assert.doesNotMatch(doc, /按用户要求等待时/);
@@ -2120,6 +2188,7 @@ test("新增 Agent 复制 GitHub 和审查配置，排除目标身份、凭据�
   const source = {
     ...cfg,
     poll: 37,
+    progress_interval: 25,
     review_timeout: 68,
     review_in: false,
     prompt_out: "保留指标",
@@ -2135,6 +2204,7 @@ test("新增 Agent 复制 GitHub 和审查配置，排除目标身份、凭据�
     authors: source.authors,
     scope: source.scope,
     poll: 37,
+    progress_interval: 25,
     review_timeout: 68,
     review_in: false,
     review_out: source.review_out,
