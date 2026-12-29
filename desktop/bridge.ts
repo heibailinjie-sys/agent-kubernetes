@@ -243,7 +243,7 @@ export class Bridge {
         break;
     }
     this.queue.add(rows, this.cfg);
-    this.message = "已连接 · 游标 " + this.queue.cursor();
+    this.message = "已连接";
   }
   start() {
     if (this.loop) return;
