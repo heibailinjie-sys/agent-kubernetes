@@ -97,25 +97,39 @@ function home() {
   guide.setAttribute("aria-labelledby", "guideTitle");
   guide.innerHTML = `<div class="row guide-head"><h1 id="guideTitle">使用说明</h1><button class="bare push" id="closeGuide" aria-label="关闭使用说明" autofocus>关闭 ✕</button></div>
   <div class="guide-body" tabindex="0" role="region" aria-label="操作步骤">
-    <p>用这台电脑管理 Windows 本机或 Linux 容器里的 CodeAgent。你可以直接操作终端，也可以让 GPT 通过 GitHub Issue（任务单）派发实验。</p>
+    <p>让 GPT 在 GitHub 上创建 Issue（任务单），桌面程序自动接单，在指定的电脑或容器里启动 CodeAgent，再把结果回复到原 Issue。</p>
     <div class="guide-flow">
-      <div><b>GPT</b><span>拆解任务，验收结果</span></div><span>↔</span>
+      <div><b>GPT</b><span>派发任务，验收结果</span></div><span>↔</span>
       <div><b>GitHub Issue</b><span>保存任务和回帖</span></div><span>↔</span>
       <div><b>桌面程序与 Agent</b><span>接单、执行、回报</span></div>
     </div>
-    <h2>添加接单的 Agent</h2>
-    <p>在实际执行任务的环境里安装并登录 CodeAgent。在主界面点击「新增 Agent」，选择 Windows 本机和项目目录，或选择 Linux 容器，填写宿主机 SSH 信息、容器名和容器内项目路径，核对指纹并测试连接。只需本地操作时，保存后点击齿轮旁的命令行图标即可新建会话，无需配置 GitHub。</p>
-    <h2>让 GPT 派发第一张任务单</h2>
+    <h2>七步跑通第一次派单</h2>
     <ol>
-      <li><b>设置接单规则。</b>在新建窗口或该行的齿轮设置中给 Agent 一个唯一标记，例如 <code>[local-agent]</code>。填写派单仓库（如 <code>team/project</code>）、允许创建任务的 GitHub 登录名、项目授权范围和对该仓库有 Issues 读写权限的 Token。字段旁的问号有填写示例。</li>
-      <li><b>保存并开始监听。</b>点击对应行的「开始监听」，等状态变为「已连接」。程序会定期检查新 Issue。自动创建的在线状态单用于更新心跳，请保留它，另开任务单。</li>
-      <li><b>把派单规则交给 GPT。</b>点击「导出 Skill」，将生成的 SKILL.md 提供给已连接 GitHub 且能创建 Issue 的 GPT。文件包含全部在线 Agent 的标记、仓库和授权范围。配置变化后重新导出。</li>
-      <li><b>先试一个只读任务。</b>把下方标记换成自己的，再把这段话发给 GPT。请确保授权范围允许读取 README。
-      <blockquote>请按 SKILL.md 给 [local-agent] 派一张任务单。只读取项目根目录的 README.md，回复第一行标题。文件不存在就说明原因。不要修改源码。</blockquote></li>
+      <li><b>安装 CodeAgent 并完成登录</b>
+        在实际执行任务的 Windows 本机或 Linux 容器中，用执行任务的账号运行 <code>codeagent</code>。按提示登录，发送一句“请回复 OK”，确认收到回复。只用容器时，Windows 无需安装 CodeAgent。</li>
+      <li><b>准备存放 Issue 的 GitHub 仓库</b>
+        打开或新建一个已启用 Issues 的仓库，确认可以创建 Issue。比如仓库地址是 <code>https://github.com/team/project</code>，派单仓库就填 <code>team/project</code>。项目源码可以放在别处。</li>
+      <li><b>申请对该仓库有效的个人访问令牌（Token）</b>
+        在 GitHub 个人设置的 Developer settings 中创建细粒度个人访问令牌。选择仓库所属账号或组织，在 Repository access 中选中派单仓库，将 Issues 权限设为 Read and write。若需组织审批，等批准后再使用。
+        <span class="guide-note">Token 只填在桌面程序里。不要发给 GPT，也不要写进 Issue。</span></li>
+      <li><b>新增 Agent 并完成配置</b>
+        点击主界面「新增 Agent」，选择运行环境和项目目录。Linux 容器还需填写 SSH 信息和容器名，核对主机指纹并测试连接。只选可信目录，程序可能自动确认项目的信任提示。
+        <p>填写唯一标记（如 <code>[local-agent]</code>）、派单仓库、允许派单的 GitHub 用户名（GPT 创建 Issue 时使用的账号）、项目授权范围和 Token。首次测试可授权“只读项目根目录的 README.md，禁止修改文件”。点击「创建 Agent」。</p></li>
+      <li><b>开启监听，等到显示“已连接”</b>
+        点击该 Agent 右侧的「开始监听」，保持桌面程序运行。系统自动创建的在线状态单用于更新心跳，请保留它。测试任务要在连接成功后另开一张 Issue。</li>
+      <li><b>导出 Skill，把全文复制到 GPT 会话</b>
+        点击顶部「导出 Skill」并保存。用记事本打开导出的内容，核对仓库和授权范围后，按 <kbd>Ctrl+A</kbd> 全选、<kbd>Ctrl+C</kbd> 复制。在已连接 GitHub 且有权创建 Issue 的 GPT 会话中按 <kbd>Ctrl+V</kbd> 粘贴并发送。无需上传文件。</li>
+      <li><b>让 GPT 下发测试任务</b>
+        在同一会话中发送下面的指令。先确认方括号内的标记与目标 Agent 一致。
+        <blockquote id="testPrompt">请按上面的派单规则，给 <span id="exampleTag">[local-agent]</span> 新建一张 GitHub Issue，执行只读测试。只读取项目根目录 README.md 的第一行标题，文件不存在就说明原因，不修改任何文件。请发我 Issue 链接，跟进到 Agent 回帖并核对结果。</blockquote>
+        <button type="button" id="copyTest">复制测试指令</button> <span class="sub" role="status" id="copyResult"></span></li>
     </ol>
-    <p>任务开始后，点击主界面的会话可看执行过程。到原 Issue 查看进度和最终回复，再让 GPT 检查结果。关闭终端窗口会保留会话，「暂停接单」也会让已开始的任务继续执行。</p>
+    <p class="guide-success"><b>如何确认跑通了？</b>打开 GPT 返回的 Issue 链接，确认标题带有目标标记，并看到 Agent 在同一张 Issue 下回复文件标题或说明文件不存在。</p>
+    <details><summary>只想手动使用 CodeAgent？</summary>
+      <p>完成登录后，新增 Agent 并配置运行环境和项目目录。保存后点击齿轮旁的命令行图标即可启动手动会话，无需配置 GitHub 或开启监听。</p>
+    </details>
     <details><summary>没有接到任务时，先检查什么？</summary>
-     <p>保持桌面程序运行，查看「活动记录」。确认任务是在首次连接成功后新建的，仓库、创建者和唯一标记匹配。标题示例为「[local-agent] 读取 README 标题」，正文按 SKILL.md 中的模板填写。每个 Agent 依次处理任务，已连接时也可能正在忙。</p>
+     <p>保持桌面程序运行，查看「活动记录」。确认任务是在首次连接成功后新建的，仓库、创建者和唯一标记匹配。标题示例为「[local-agent] 读取 README 标题」，正文按粘贴给 GPT 的派单模板填写。如果 GPT 无法建单，请检查 GPT 的 GitHub 连接和仓库权限。每个 Agent 依次处理任务，已连接时也可能正在忙。</p>
     </details>
     <details><summary>如何增加 Agent，控制哪些信息会上传？</summary>
       <p>在主界面点「新增 Agent」，可从已有 Agent 复制 GitHub 和审查等配置。来源已保存 Token 时默认勾选复用，也可取消或输入新 Token。为新 Agent 单独填写唯一标记、项目目录和连接信息。不同 Agent 可并行执行，建议 Windows 和 Linux 合计同时活跃不超过 3 个。</p>
@@ -123,7 +137,25 @@ function home() {
     </details>
   </div><div class="guide-foot row"><button class="primary push" id="guideAdd">新增 Agent ${icon("arrow")}</button></div>`;
   content.append(guide);
+  el("copyTest").onclick = async () => {
+    const prompt = el("testPrompt");
+    try {
+      await navigator.clipboard.writeText(prompt.innerText);
+      el("copyResult").textContent = "已复制，请粘贴到同一 GPT 会话";
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(prompt);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      el("copyResult").textContent = "请按 Ctrl+C 复制选中的指令";
+    }
+  };
   el("help").onclick = () => {
+    const online = last?.profiles.filter((p: any) => p.canExport) ?? [];
+    el("exampleTag").textContent =
+      online.length === 1 ? online[0].tag : "[local-agent]";
+    el("copyResult").textContent = "";
     guide.showModal();
     guide.querySelector(".guide-body")!.scrollTop = 0;
   };
@@ -134,7 +166,12 @@ function home() {
   };
   el("skill").onclick = async () => {
     const n = await req("skill");
-    if (n) toast("已导出 " + n + " 个在线 Agent，请核对授权范围后再分享");
+    if (n)
+      toast(
+        "已导出 " +
+          n +
+          " 个在线 Agent。请打开导出内容，核对后复制全文到 GPT 会话",
+      );
   };
   const busy = new Set<string>();
   async function action(id: string, op: string) {
