@@ -199,6 +199,29 @@ async function start() {
     if (stopping || m.op === "ping") return;
     if (m.op === "stop") return stop();
     if (
+      m.op === "capture" &&
+      meta.role === "worker" &&
+      typeof m.id === "string"
+    ) {
+      // Wait for all PTY bytes already received to reach xterm. Never use replay history.
+      term.write("", () => {
+        if (stopping || manual) return;
+        const buffer = term.buffer.active;
+        send({
+          frameId: m.id,
+          frame: {
+            at: new Date().toISOString(),
+            cols: term.cols,
+            rows: term.rows,
+            x: buffer.cursorX + 1,
+            y: buffer.cursorY + 1,
+            lines: screen(),
+          },
+        });
+      });
+      return;
+    }
+    if (
       m.op === "resize" &&
       meta.role !== "review" &&
       Number.isInteger(m.cols) &&

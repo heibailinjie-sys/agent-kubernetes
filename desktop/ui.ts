@@ -141,6 +141,10 @@ function home() {
     if (off.length)
       el("missing").textContent +=
         (d.missing.length ? " · " : "") + off.join("、") + " AI 审查已关闭";
+    if (d.debug)
+      el("missing").textContent +=
+        (el("missing").textContent ? " · " : "") +
+        "Debug 已开启，进度和最终报告会上传当前终端画面";
     el("listen").textContent = d.watch
       ? "暂停接单"
       : !d.missing.length
@@ -203,7 +207,9 @@ async function preferences() {
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
  <section class="panel fields"><h2 class="wide">每分钟进度</h2>
  <label class="check wide"><input type="checkbox" id="show_thought">自动展开 Ctrl+O 并附上最新可见的 Thought 片段</label>
- <small class="wide">仅用于新建的 Issue 执行会话。最多发送 320 字符到 GitHub，可能包含项目内部信息。关闭后仍汇报工具和终端状态。</small></section>
+ <small class="wide">仅用于新建的 Issue 执行会话。最多发送 320 字符到 GitHub，可能包含项目内部信息。关闭后仍汇报工具和终端状态。</small>
+ <label class="check wide"><input type="checkbox" id="debug">Debug 模式 · 进度和最终报告附带当前屏幕</label>
+ <small class="wide">每次只采集一帧可见终端文本，不含历史。快照可能显示目录、对话和工具输出，所有能访问 Issue 的人均可查看。即使关闭 Thought 摘录，当前屏幕上的可见文字仍会出现。脱敏可能遗漏敏感信息。</small></section>
  <section class="panel fields"><h2 class="wide">独立审查</h2>
  <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
  <label class="check"><input type="checkbox" id="review_in">入站审查 · 执行任务前</label>
@@ -215,7 +221,7 @@ async function preferences() {
  <small class="wide" id="reviewHint"></small></section></div>
  <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
   const fields =
-    "repo tag project agent review_agent authors scope poll review_timeout auto browser show_thought review_in review_out prompt_in prompt_out".split(
+    "repo tag project agent review_agent authors scope poll review_timeout auto browser show_thought debug review_in review_out prompt_in prompt_out".split(
       " ",
     );
   const input = (k: string) => el(k) as HTMLInputElement;
@@ -312,6 +318,21 @@ async function preferences() {
               ? f.value.split(/[,，\s]+/).filter(Boolean)
               : f.value;
     }
+    if (
+      c.debug &&
+      (!data.debug ||
+        data.repo !== c.repo ||
+        data.review_out !== c.review_out) &&
+      !confirm(
+        "确认向 " +
+          c.repo +
+          " 的任务评论上传当前可见的 CodeAgent 屏幕？" +
+          (c.review_out
+            ? "快照会经过出站审查。"
+            : "出站审查已关闭，仅使用本地规则脱敏。"),
+      )
+    )
+      return;
     await req("save", c);
   };
 }

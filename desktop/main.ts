@@ -206,6 +206,7 @@ function setup() {
           return {
             canExport: !!bridge?.canExport,
             onlineIssue: bridge?.presence.number,
+            debug: c.debug,
             reviewIn: c.review_in,
             reviewOut: c.review_out,
             missing: missingForWatch(c, !!token),

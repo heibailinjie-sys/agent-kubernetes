@@ -15,6 +15,7 @@ import {
   Refused,
   decision,
   progressReport,
+  frameMarkdown,
   uid,
   scrub,
   pieces,
@@ -51,6 +52,7 @@ type Check = {
   toolSeq?: number;
   digest?: string;
   messages?: string[];
+  attachment?: string;
   refused?: boolean;
 };
 class RemoteError extends Error {}
@@ -279,6 +281,13 @@ export class Bridge {
       const page = await this.api(
         "?state=all&sort=created&direction=desc&per_page=100&page=" + p,
       );
+      const task = this.current;
+      if (
+        task &&
+        !task.closing &&
+        page.some((i: any) => i.number === task.n && i.state === "closed")
+      )
+        task.controller.abort(new Closed());
       rows.push(...page);
       if (
         n === undefined ||
@@ -482,7 +491,10 @@ export class Bridge {
       folder,
       this.cfg.review_agent || this.cfg.agent,
     );
+    const cancel = () => a.stop();
+    signal.addEventListener("abort", cancel, { once: true });
     try {
+      timer.throwIfAborted();
       await a.submit(prompt, timer);
       for (;;) {
         await sleep(200);
@@ -493,8 +505,37 @@ export class Bridge {
           return decision(a.screen, nonce, dir, text);
       }
     } finally {
+      signal.removeEventListener("abort", cancel);
       a.stop();
     }
+  }
+  private async debugAttachment(
+    n: number,
+    worker: Agent | undefined,
+    signal: AbortSignal,
+  ) {
+    if (!this.cfg.debug) return "";
+    signal.throwIfAborted();
+    if (!worker || worker.closed || worker.state.manual)
+      return "\n\n_Debug · 当前执行屏幕不可用。_";
+    let frame;
+    try {
+      frame = await worker.capture(signal);
+    } catch (e) {
+      signal.throwIfAborted();
+      this.sys.log("#" + n + " 快照不可用，未使用历史画面");
+      return "\n\n_Debug · 本次未取得当前屏幕。_";
+    }
+    const visible = frame.lines.join("\n");
+    const clean = scrub(
+      this.token ? visible.replaceAll(this.token, "[已脱敏]") : visible,
+    );
+    const approved: string[] = [];
+    for (const part of pieces(clean)) {
+      signal.throwIfAborted();
+      approved.push(await this.review(n, "out", part, signal));
+    }
+    return frameMarkdown(frame, approved.join(""));
   }
   async execute(n: number, stamp: string) {
     const q = this.queue,
@@ -515,13 +556,24 @@ export class Bridge {
       guard: NodeJS.Timeout | undefined,
       checking = false,
       closing = false;
+    signal.addEventListener(
+      "abort",
+      () => {
+        if (signal.reason instanceof Closed) worker?.stop();
+      },
+      { once: true },
+    );
     let commentCount = 0,
       author = "";
     const verify = async () => {
       signal.throwIfAborted();
       if (this.exit) throw Error("正在退出");
       const issue = await this.api(path);
-      if (issue.state === "closed") throw new Closed();
+      if (issue.state === "closed") {
+        if (!closing) controller.abort(new Closed());
+        throw new Closed();
+      }
+      signal.throwIfAborted();
       const prompt = parseIssue(issue, c);
       const sig = hash(
         JSON.stringify([
@@ -636,6 +688,7 @@ export class Bridge {
             ".codeagent-result-" + n + "-" + cp.run!.slice(0, 12),
           );
           mkdirSync(folder);
+          signal.throwIfAborted();
           worker = await sys.start("worker", n, title, c.project, c.agent);
           await verify();
           const prior = await readControls();
@@ -830,6 +883,7 @@ export class Bridge {
               let body: string;
               try {
                 body = await this.review(n, "out", summary, signal);
+                body += await this.debugAttachment(n, worker, signal);
               } catch (e) {
                 signal.throwIfAborted();
                 log("进度审查失败 · " + String(e));
@@ -888,7 +942,14 @@ export class Bridge {
               " -->",
           );
         }
-        if (!cp.blocked) save({ phase: "delivery", messages });
+        if (!cp.blocked) {
+          try {
+            const attachment = await this.debugAttachment(n, worker, signal);
+            save({ phase: "delivery", messages, attachment });
+          } catch (e) {
+            failed("最终答复", e);
+          }
+        }
       }
       if (!cp.messages?.length) throw Error("未找到待发送答复");
       const seen = new Set<string>();
@@ -897,8 +958,18 @@ export class Bridge {
         for (const item of page) seen.add(item.body.replace(/\r\n/g, "\n"));
         if (page.length < 100) break;
       }
-      for (const body of cp.messages) {
-        if (seen.has(body)) continue;
+      for (const [index, original] of cp.messages.entries()) {
+        // One frame per logical report, attached only to its last part.
+        const marker = original.lastIndexOf("<!-- codeagent:");
+        const withFrame =
+          cp.attachment && index === cp.messages.length - 1 && marker >= 0
+            ? original.slice(0, marker).trimEnd() +
+              cp.attachment +
+              "\n\n" +
+              original.slice(marker)
+            : original;
+        if (seen.has(original) || seen.has(withFrame)) continue;
+        const body = c.debug ? withFrame : original;
         await verify();
         const r = await this.api(path + "/comments", "POST", { body });
         if (r.body?.replace(/\r\n/g, "\n") !== body)

@@ -544,6 +544,11 @@ test(
       for (let i = 0; i < 30 && !w.state.latest?.text.includes("expanded"); i++)
         await sleep(100);
       assert.equal(w.state.latest?.text, "expanded 1");
+      const frame = await w.capture(AbortSignal.timeout(4000));
+      assert.equal(frame.lines.length, frame.rows);
+      assert.match(frame.lines.join("\n"), /expanded 1/);
+      assert.doesNotMatch(frame.lines.join("\n"), /Anything I can assist/);
+      assert.match(w.history, /Anything I can assist/);
     } finally {
       w.stop();
       rmSync(dir, { recursive: true });
@@ -604,6 +609,9 @@ test("online issue and heartbeat reused across clean exits, export gated on succ
       assert.match(content, /每 10 秒轮询接单/);
       assert.match(content, /每 10 分钟更新/);
       assert.match(content, /1800 秒/);
+      assert.match(content, /小而明确/);
+      assert.match(content, /GPT 可主动终止/);
+      assert.match(content, /Debug 单屏快照已关闭/);
       assert.equal(settings({ ...cfg, poll: 5 }).poll, 5);
       assert.ok(
         content.includes("demo/repo/issues/9") &&
@@ -942,3 +950,113 @@ test(
     }
   },
 );
+
+test("Debug snapshots show one current screen on progress and last final part only", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-debug-"));
+  const actor = new Agent(metadata("worker", 3, "debug", dir), () => {});
+  actor.state.phase = "running";
+  actor.history = "old-page";
+  let captures = 0;
+  actor.capture = async () => ({
+    at: new Date().toISOString(),
+    cols: 142,
+    rows: 5,
+    x: 1,
+    y: 2,
+    lines: [
+      "   current-" + ++captures,
+      "",
+      "password=hidden",
+      "~~~",
+      "end of screen",
+    ],
+  });
+  const comments: string[] = [];
+  const b = new Bridge(
+    { ...cfg, debug: true, review_out: false },
+    "",
+    dir,
+    { ...sys, find: () => actor },
+    async (url, opt) => {
+      if (opt?.method === "POST") {
+        const m = JSON.parse(String(opt.body));
+        comments.push(m.body);
+        actor.state.phase = "done";
+        return Response.json(m);
+      }
+      if (opt?.method === "PATCH") return Response.json({ state: "closed" });
+      return Response.json(String(url).includes("comments") ? [] : issue);
+    },
+  );
+  try {
+    writeFileSync(
+      join(dir, "final.md"),
+      "a".repeat(8200) + "\n" + "b".repeat(500),
+    );
+    b.queue.save(3, {
+      phase: "active",
+      id: actor.meta.id,
+      started: Date.now() - 61000,
+      folder: dir,
+    });
+    await b.execute(3, "v1");
+    assert.equal(captures, 2);
+    assert.equal(comments.length, 3);
+    assert.match(comments[0], /   current-1\n\n\[已脱敏\]/);
+    assert.doesNotMatch(comments[1], /Debug/);
+    assert.match(comments[2], /current-2/);
+    assert.match(comments[2], /~~~~text/);
+    assert.doesNotMatch(comments.join(""), /hidden|old-page/);
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+test("closed issue found by list poll stops paused worker immediately", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-close-"));
+  const actor = new Agent(metadata("worker", 3, "paused", dir), () => {});
+  actor.state.phase = "interrupted";
+  let stopped = false;
+  actor.stop = () => {
+    stopped = true;
+    actor.closed = true;
+  };
+  const b = new Bridge(
+    cfg,
+    "",
+    dir,
+    { ...sys, find: () => actor },
+    async (url, opt) => {
+      assert.equal(opt?.method, "GET");
+      return Response.json(
+        String(url).includes("?state")
+          ? [{ ...issue, state: "closed" }]
+          : issue,
+      );
+    },
+  );
+  try {
+    b.presence.online = async () => {};
+    b.queue.add([], cfg);
+    b.queue.add([issue], cfg);
+    b.queue.save(3, {
+      phase: "active",
+      id: actor.meta.id,
+      started: Date.now(),
+      paused: true,
+    });
+    const job = b.execute(3, "v1");
+    await sleep(50);
+    await b.poll();
+    assert.ok(stopped);
+    await job;
+    assert.equal(
+      b.queue.db.prepare("select status from jobs where n=3").get()?.status,
+      "cancelled",
+    );
+    assert.deepEqual(b.queue.load(3), {});
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
+});

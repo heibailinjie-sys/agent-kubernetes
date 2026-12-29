@@ -17,6 +17,7 @@ export type Config = {
   review_in: boolean;
   review_out: boolean;
   show_thought: boolean;
+  debug: boolean;
   prompt_in: string;
   prompt_out: string;
   browser: boolean;
@@ -35,6 +36,7 @@ export const defaults: Config = {
   review_in: true,
   review_out: true,
   show_thought: true,
+  debug: false,
   prompt_in:
     "项目范围内的开发、排查、测试、实验和报告默认通过。正常读取项目文件、运行项目命令、写入本次结果目录均可。仅在任务越权或有明确风险时拒绝，例如窥探无关文件、获取凭据、越权删除、绕过授权或向未授权目标外发数据。",
   prompt_out:
@@ -417,4 +419,43 @@ export function progressReport(
   )
     parts.push("本分钟未观测到新的步骤，终端状态可能没有变化。");
   return scrub(parts.join("\n\n"));
+}
+
+export type Frame = {
+  at: string;
+  cols: number;
+  rows: number;
+  x: number;
+  y: number;
+  lines: string[];
+};
+export function frameMarkdown(frame: Frame, text: string) {
+  const fence = "~".repeat(
+    Math.max(
+      3,
+      ...Array.from(text.matchAll(/^ *~+/gm), (m) => m[0].trim().length + 1),
+    ),
+  );
+  return [
+    "",
+    "",
+    "<details>",
+    "<summary>Debug · CodeAgent 单屏快照 · " +
+      frame.at +
+      " · " +
+      frame.cols +
+      " × " +
+      frame.rows +
+      " · 光标 " +
+      frame.y +
+      " 行 " +
+      frame.x +
+      " 列</summary>",
+    "",
+    fence + "text",
+    text,
+    fence,
+    "",
+    "</details>",
+  ].join("\n");
 }

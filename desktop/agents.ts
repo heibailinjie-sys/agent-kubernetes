@@ -3,11 +3,44 @@ import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
 
-import { Meta, Role, Status, uid, sleep, identify } from "./core";
+import { Frame, Meta, Role, Status, uid, sleep, identify } from "./core";
 export class Agent {
   socket?: Socket;
   history = "";
   screen = "";
+  private captures = new Map<string, (frame: Frame) => void>();
+  async capture(signal: AbortSignal): Promise<Frame> {
+    signal.throwIfAborted();
+    if (this.closed || this.state.manual || this.meta.role !== "worker")
+      throw Error("执行屏幕不可用");
+    const id = uid();
+    return new Promise((resolve, reject) => {
+      const clear = () => {
+        this.captures.delete(id);
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+      };
+      const abort = () => {
+        clear();
+        reject(signal.reason);
+      };
+      const timer = setTimeout(() => {
+        clear();
+        reject(Error("单屏快照超时"));
+      }, 3000);
+      signal.addEventListener("abort", abort, { once: true });
+      this.captures.set(id, (frame) => {
+        clear();
+        resolve(frame);
+      });
+      try {
+        this.send({ op: "capture", id });
+      } catch (e) {
+        clear();
+        reject(e);
+      }
+    });
+  }
   error = "";
   closed = false;
   state: Status & { ready?: boolean };
@@ -80,6 +113,10 @@ export class Agent {
       createInterface({ input: s }).on("line", (line) => {
         try {
           const m = JSON.parse(line);
+          if (m.frameId) {
+            this.captures.get(m.frameId)?.(m.frame);
+            return;
+          }
           if (m.status) this.state = m.status;
           if (m.screen) this.screen = m.screen;
           if (m.data) this.history = (this.history + m.data).slice(-2000000);
