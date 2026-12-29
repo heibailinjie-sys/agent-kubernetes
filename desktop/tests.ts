@@ -556,6 +556,16 @@ test(
   },
 );
 
+function checkDispatchRules(doc: string) {
+  assert.match(doc, /默认由 GPT 负责方案设计、项目源码修改与提交/);
+  assert.match(doc, /除非用户明确授权本地 Agent 改源码/);
+  assert.match(doc, /默认不修改项目源码/);
+  assert.match(doc, /不同 Agent 并行执行/);
+  assert.match(doc, /Windows 本机和 Linux 容器合计尽量保持同时活跃的 Agent 不超过 3 个/);
+  assert.match(doc, /执行和审查会话，空闲监听不计入/);
+  assert.match(doc, /优先分批派发/);
+}
+
 test("online issue and heartbeat reused across clean exits, export gated on successful polling", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ak-online-"));
   const user = { login: "listener" };
@@ -606,6 +616,7 @@ test("online issue and heartbeat reused across clean exits, export gated on succ
       b.start();
       for (let x = 0; x < 20 && !b.canExport; x++) await sleep(50);
       const content = b.exportSkill();
+      checkDispatchRules(content);
       assert.match(content, /每 10 秒轮询接单/);
       assert.match(content, /每 10 分钟更新/);
       assert.match(content, /1800 秒/);
@@ -1345,6 +1356,7 @@ test("合并导出只允许已上线 Agent，分开账号、标记和授权范�
       x.message = "已连接";
     }
     const doc = a.exportSkill([a, b]);
+    checkDispatchRules(doc);
     for (const text of [
       "[local] · Windows 本机",
       "[gpu] · Linux 容器",
