@@ -828,7 +828,11 @@ async function terminalWindow() {
         .filter(Boolean)
         .join("\n") || "暂无统计";
     el("cwd").textContent = s.cwd;
-    el("changes").textContent = s.changes.join("\n");
+    const legacy =
+      !s.startupProtocol && s.role !== "review" && !s.closed && s.pid;
+    el("changes").textContent =
+      (legacy ? "旧版终端进程，需新建会话才能使用新版启动检查。\n" : "") +
+      s.changes.join("\n");
   }
   let buffering = true;
   const early: any[] = [];
@@ -919,6 +923,14 @@ async function terminalWindow() {
         }
       }
     }
+    if (state.role !== "review")
+      rows.push(
+        "===== 启动检查 v" + (state.startupProtocol || "旧版") + " =====",
+        ...state.changes.filter(
+          (line: string) =>
+            line.includes("Bypass ·") || line.includes("自动确认 Linux"),
+        ),
+      );
     if (marks.length) rows.push("===== 反色或背景高亮 =====", ...marks);
     if ((el("history") as HTMLInputElement).checked) {
       const normal = term.buffer.normal;

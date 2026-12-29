@@ -1402,17 +1402,25 @@ test(
 
 function bypassScreen(selection: number) {
   return [
-    "  WARNING: CodeAgent running in Bypass Permissions mode                     ✕",
+    ...Array<string>(14).fill(""),
+    "   WARNING: CodeAgent running in Bypass Permissions mode" +
+      " ".repeat(80) +
+      "✕",
+    "",
     "",
     "In Bypass Permissions mode, CodeAgent will not ask for your approval before running potentially dangerous commands.",
     "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged.",
     "By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.",
     "If you are unsure, ask the ops team for help.",
+    "",
     ...["1. No, exit", "2. Yes, I accept", "3. Yes, and don't ask again"].map(
       (v, i) => (selection === i + 1 ? "> " : "  ") + v,
     ),
-    "─".repeat(120),
+    "",
+    "   " + "─".repeat(136),
+    "",
     "Select option ↑↓ | Confirm enter | No, exit esc",
+    ...Array<string>(13).fill(""),
   ];
 }
 test("Bypass 启动警告仅确认本次，拒绝残缺、额外风险和永久选项", () => {
@@ -1420,7 +1428,7 @@ test("Bypass 启动警告仅确认本次，拒绝残缺、额外风险和永久�
   assert.equal(bypassPrompt(bypassScreen(2)), "accept");
   assert.equal(bypassPrompt(bypassScreen(3)), undefined);
   assert.equal(bypassPrompt(bypassScreen(0)), undefined);
-  assert.equal(bypassPrompt(bypassScreen(2).slice(0, -1)), undefined);
+  assert.equal(bypassPrompt(bypassScreen(2).slice(0, 28)), undefined);
   assert.equal(
     bypassPrompt(["Do you want to proceed?", ...bypassScreen(2)]),
     undefined,
@@ -1649,15 +1657,21 @@ printf '\\033[0m'
 IFS= read -r -n 1 key
 [[ "$key" == $'\\r' ]] || exit 3
 printf '\\033[2J\\033[H'
+printf '│ > Anything I can assist you with?\\r\\n│ Default (Cycle shift+tab) | Test | Agent: Standard'
+sleep 1
+printf '\\033[2J\\033[H'
 cat <<'WARNING'
-${bypassScreen(1).join("\r\n")}
+${bypassScreen(1).slice(0, 29).join("\r\n")}
 WARNING
 IFS= read -r -N 3 key
 [[ "$key" == $'\\033[B' ]] || exit 7
+# Drop the first key like a CLI still attaching its input handler.
+IFS= read -r -N 3 key
+[[ "$key" == $'\\033[B' ]] || exit 10
 if IFS= read -r -n 1 -t 0.5 key; then exit 8; fi
 printf '\\033[2J\\033[H'
 cat <<'SELECTED'
-${bypassScreen(2).join("\r\n")}
+${bypassScreen(2).slice(0, 29).join("\r\n")}
 SELECTED
 IFS= read -r -n 1 key
 [[ "$key" == $'\\r' ]] || exit 9
@@ -1687,7 +1701,7 @@ exec cat
       symlinkSync(join(dir, "env"), join(folder, "final.md"));
       await assert.rejects(files.read(folder));
       await a.connect("codeagent", r);
-      for (let i = 0; i < 80 && !a.history.includes("ready-ssh"); i++)
+      for (let i = 0; i < 110 && !a.history.includes("ready-ssh"); i++)
         await sleep(100);
       assert.ok(tty);
       assert.match(a.history, /ready-ssh/);

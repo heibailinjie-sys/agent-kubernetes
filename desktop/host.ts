@@ -45,7 +45,11 @@ async function start() {
   let dispatched = false;
   let checkingStartup = meta.role === "worker" || meta.role === "manual";
   let workspacePending = !!meta.remote;
-  let bypassStep: "initial" | "moved" | "accepted" = "initial";
+  let downCount = 0,
+    lastDown = 0;
+  let warningSeen = false,
+    accepted = false;
+  const settleMs = () => (checkingStartup && !accepted ? 1800 : 800);
   const startupDeadline = Date.now() + 30000;
   let candidate = "";
   function checkStartup() {
@@ -54,9 +58,17 @@ async function start() {
       stopping ||
       finished ||
       Date.now() >= startupDeadline ||
-      info.phase !== "unknown"
+      !["unknown", "idle"].includes(info.phase)
     ) {
+      if (warningSeen && !accepted)
+        change("Bypass · 启动检查结束，未确认第 2 项");
       checkingStartup = false;
+      return;
+    }
+    // The splash input box can render before the modal.
+    if (info.phase === "idle") {
+      candidate = "";
+      workspacePending = false;
       return;
     }
     // Re-read the live screen after each key. Never send Down and Enter together.
@@ -72,15 +84,31 @@ async function start() {
       change("已自动确认 Linux 项目目录信任提示");
       return;
     }
-    if (bypassStep === "accepted") return;
+    if (accepted) return;
     const action = bypassPrompt(lines);
-    if (action === "down" && bypassStep === "initial") {
-      bypassStep = "moved";
-      p.write("\x1b[B");
+    if (
+      !warningSeen &&
+      lines.some((l) =>
+        l.includes("WARNING: CodeAgent running in Bypass Permissions mode"),
+      )
+    ) {
+      warningSeen = true;
+      change(
+        action
+          ? "Bypass · 已识别启动警告"
+          : "Bypass · 警告内容或选项不完整，等待刷新",
+      );
+    }
+    if (action === "down" && downCount < 2 && Date.now() - lastDown >= 2000) {
+      const application = term.modes.applicationCursorKeysMode;
+      downCount++;
+      lastDown = Date.now();
+      p.write(application ? "\x1bOB" : "\x1b[B");
+      change("Bypass · 选中第 1 项，已发送 ↓ " + downCount + "/2，等待第 2 项");
     } else if (action === "accept") {
-      bypassStep = "accepted";
+      accepted = true;
       p.write("\r");
-      change("已自动确认 Bypass · 仅本次会话");
+      change("已自动确认 Bypass · 仅本次会话（第 2 项已发送 Enter）");
     }
   }
   function send(packet: any) {
@@ -147,6 +175,7 @@ async function start() {
     send({
       status: {
         ...info,
+        startupProtocol: 2,
         manual,
         pid: p.pid,
         tools: [...tools],
@@ -161,7 +190,7 @@ async function start() {
           !busy &&
           (info.phase === "idle" ||
             (meta.role === "worker" && info.phase === "interrupted")) &&
-          Date.now() - since >= 800,
+          Date.now() - since >= settleMs(),
       },
       screen:
         meta.role === "review" && info.phase === "done"
@@ -257,8 +286,20 @@ async function start() {
       dirty = true;
       return;
     }
-    checkingStartup = false;
+    // xterm can answer terminal capability/cursor queries without a keystroke.
+    if (
+      manual &&
+      m.op === "key" &&
+      typeof m.text === "string" &&
+      /^(?:\x1b\[(?:[?>]?[\d;]+c|\??\d+;\d+R|0n))+$/.test(m.text)
+    ) {
+      p.write(m.text);
+      return;
+    }
+    if (checkingStartup && ["mode", "key", "prompt"].includes(m.op))
+      change("Bypass · 人工操作，停止启动检查");
     if (m.op === "mode" && meta.role !== "review") {
+      checkingStartup = false;
       manual = !!m.manual;
       if (manual) {
         clearTimeout(secondEsc);
@@ -303,7 +344,7 @@ async function start() {
           : info.phase !== "idle") ||
         pending ||
         busy ||
-        Date.now() - since < 800
+        Date.now() - since < settleMs()
       ) {
         if (m.correction) return;
         throw Error("终端未就绪");
@@ -313,6 +354,7 @@ async function start() {
         /[\x00-\x1f\x7f-\x9f]/.test(m.text)
       )
         throw Error("输入内容过长或含控制字符");
+      checkingStartup = false;
       pending = true;
       busy = true;
       p.write("\x1b[200~" + m.text + "\x1b[201~");
@@ -325,6 +367,7 @@ async function start() {
       return;
     }
     if (!manual || busy) throw Error("请先接管终端");
+    checkingStartup = false;
     if (m.op === "key" && typeof m.text === "string" && m.text.length <= 65536)
       p.write(m.text);
     if (
