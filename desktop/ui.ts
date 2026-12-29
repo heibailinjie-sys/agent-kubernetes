@@ -252,37 +252,104 @@ function home() {
   setInterval(update, 950);
 }
 async function preferences(profileId?: string, adding = false) {
-  const pathField = (k: string, label: string, placeholder: string) =>
-    `<label class="wide">${label}<span class="row"><input id="${k}" placeholder="${placeholder}"><button type="button" data-pick="${k}">浏览…</button></span></label>`;
+  const guidance: Record<string, [string, string, string?]> = {
+    tag: [
+      "唯一标题标记",
+      "在 GitHub Issue 标题中用这个标记指定接单的 Agent。每个 Agent 的标记要唯一，保留方括号，每个标题只放一个标记。",
+      "填 [local-agent]，标题写「[local-agent] 运行测试」。",
+    ],
+    repo: [
+      "派单仓库",
+      "Agent 在这个 GitHub 仓库查找任务并回帖。填写“仓库所有者/仓库名”，省略网址和 /issues。项目代码可以放在另一个仓库。",
+      "example-team/decode-experiments",
+    ],
+    authors: [
+      "允许派单的 GitHub 用户名",
+      "只接收这些账号创建的 Issue。GPT 代发时，填 GitHub 上显示的 Issue 作者登录名。省略 @，多个账号用逗号分隔。",
+      "alice-dev, bob-lab",
+    ],
+    scope: [
+      "项目授权范围",
+      "用文字说明允许操作的项目、设备、输出目录和禁止事项。GPT 派单和 Agent 审查会参考这些约定。系统文件权限仍需单独设置。",
+      "仅在 /workspace/project 用 NPU 3 运行 Decode 实验。结果写入 results/，禁止修改源码或上传原始日志。",
+    ],
+    project: [
+      "项目目录（CodeAgent 启动目录）",
+      "CodeAgent 从这里启动。Windows 选择本机目录，Linux 填容器内的绝对路径。",
+      "Windows 用 D:\work\project，Linux 用 /workspace/project。",
+    ],
+    host: [
+      "宿主机 IP",
+      "填写 Windows 可以通过 SSH 连接的 Docker 宿主机地址，容器内部地址不适用。",
+      "192.168.1.20",
+    ],
+    username: [
+      "SSH 用户名",
+      "填写宿主机的登录账号。该账号需要能直接运行 docker exec。",
+      "lab-user",
+    ],
+    container: [
+      "容器名称",
+      "在宿主机运行 docker ps，填写目标容器的 NAMES 列。容器需已启动。",
+      "decode-lab",
+    ],
+    poll: [
+      "轮询间隔（秒）",
+      "每隔多少秒检查 GitHub 上的新任务和更新。可填 5 到 300 的整数，间隔越短，请求越频繁。",
+      "填 10 表示每 10 秒检查一次。",
+    ],
+    token: [
+      "GitHub Token",
+      "供监听账号读取任务、维护在线状态和回帖。使用对派单仓库有 Issues 读写权限的令牌。请勿把令牌写进 Issue 或授权范围。",
+    ],
+    review_timeout: [
+      "审查超时（秒）",
+      "每次独立审查最多等待的秒数，范围为 5 到 600。此项不限制实验运行时间。",
+      "45",
+    ],
+    prompt_in: [
+      "入站审查提示词",
+      "任务执行前，告诉审查 Agent 哪些操作应当拒绝。留空保存可恢复默认规则。",
+      "允许执行指定实验。拒绝修改项目源码或访问无关目录的任务。",
+    ],
+    prompt_out: [
+      "出站审查提示词",
+      "发布评论前，告诉审查 Agent 哪些内容需要遮盖或禁止发布。留空保存可恢复默认规则。",
+      "保留性能指标，遮盖凭据，禁止发布原始日志。",
+    ],
+  };
+  function field(id: string, control: string, wide = false) {
+    const [title, hint, example] = guidance[id];
+    return `<div class="help-field${wide ? " wide" : ""}">
+      <div class="help-heading">
+        <label for="${id}"${id === "token" ? ' id="tokenState"' : ""}>${esc(title)}</label>
+        <button type="button" class="field-help" aria-label="${esc(title)}填写说明" aria-describedby="${id}-tip">?</button>
+        <span id="${id}-tip" role="tooltip" hidden>${esc(hint)}${example ? `<strong>示例</strong>${esc(example)}` : ""}</span>
+      </div>${control}
+    </div>`;
+  }
   content.innerHTML = `<form id="prefs"><div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
  <section class="panel fields"><div class="wide row"><select id="profiles" aria-label="选择 Agent"></select><button type="button" id="add">＋ 新增 Agent</button><button type="button" id="remove">删除配置</button></div>
  <label>运行环境<select id="kind"><option value="local">Windows 本机</option><option value="remote">Linux 容器 · SSH</option></select></label>
- <div class="tag-field">
-   <div class="tag-heading">
-     <label for="tag">唯一标题标记</label>
-     <button type="button" class="tag-help" aria-label="什么是唯一标题标记？" aria-describedby="tag-tip">?</button>
-     <span id="tag-tip" role="tooltip">这个标记决定哪个 Agent 接单。每个 Agent 使用不同的标记，填写时保留方括号。<br>例如，标题为「[local-agent] 运行测试」的 GitHub Issue 只会由标记为 [local-agent] 的 Agent 接收。每个标题只放一个标记。</span>
-   </div>
-   <input id="tag" aria-describedby="tag-tip" placeholder="[local-agent]">
- </div>
+ ${field("tag", '<input id="tag" placeholder="[local-agent]">')}
  <div id="connection" class="wide fields">
- <label>宿主机 IP<input id="host" placeholder="192.168.1.20"></label>
+ ${field("host", '<input id="host" placeholder="192.168.1.20">')}
  <label>SSH 端口<input id="port" type="number" min="1" max="65535"></label>
- <label>SSH 用户名<input id="username" autocomplete="off"></label>
+ ${field("username", '<input id="username" autocomplete="off">')}
  <label>SSH 密码<input id="password" type="password" autocomplete="new-password"></label>
- <label>容器名称<input id="container" placeholder="my-container"></label>
+ ${field("container", '<input id="container" placeholder="my-container">')}
  <button type="button" id="test">测试连接</button>
  <small class="wide wrap" id="testStatus"></small>
  </div>
- ${pathField("project", "项目目录（CodeAgent 启动目录）", "选择 CodeAgent 工作目录")}
+ ${field("project", '<span class="row"><input id="project" placeholder="选择 CodeAgent 工作目录"><button type="button" data-pick="project">浏览…</button></span>', true)}
  <div class="wide row" id="localVersion"><small id="version" role="status">正在检测 CodeAgent…</small><button type="button" id="retry" style="display:none">重新检测</button></div>
- <label>审查超时（秒）<input type="number" min="5" max="600" id="review_timeout" required></label><label class="check"><input type="checkbox" id="browser">自动打开执行窗口</label></section>
+ ${field("review_timeout", '<input type="number" min="5" max="600" id="review_timeout" required>')}<label class="check"><input type="checkbox" id="browser">自动打开执行窗口</label></section>
  <section class="panel fields"><h2 class="wide">GitHub Issue 监听</h2>
- <label>仓库<input id="repo" placeholder="owner/repository"></label>
- <label class="wide">允许派单的 GitHub 用户名<input id="authors" placeholder="多个用户名用逗号分隔"></label>
- <label class="wide">项目授权范围<textarea rows="2" id="scope" placeholder="允许处理的代码、文档和实验范围"></textarea></label>
- <label>轮询间隔（秒）<input type="number" min="5" max="300" id="poll" required></label><label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
- <label class="wide"><span id="tokenState">GitHub Token</span><input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限"></label>
+ ${field("repo", '<input id="repo" placeholder="owner/repository">')}
+ ${field("authors", '<input id="authors" placeholder="多个用户名用逗号分隔">', true)}
+ ${field("scope", '<textarea rows="2" id="scope" placeholder="允许处理的代码、文档和实验范围"></textarea>', true)}
+ ${field("poll", '<input type="number" min="5" max="300" id="poll" required>')}<label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
+ ${field("token", '<input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限">', true)}
  <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section>
  <section class="panel fields"><h2 class="wide">每分钟进度</h2>
  <label class="check wide"><input type="checkbox" id="show_thought">自动展开 Ctrl+O 并附上最新可见的 Thought 片段</label>
@@ -293,12 +360,46 @@ async function preferences(profileId?: string, adding = false) {
  <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
  <label class="check"><input type="checkbox" id="review_in">入站审查 · 执行任务前</label>
  <button class="push" type="button" id="reset_in">恢复入站默认</button>
- <label class="wide">入站审查提示词<textarea id="prompt_in" rows="4" maxlength="2000"></textarea></label>
+ ${field("prompt_in", '<textarea id="prompt_in" rows="4" maxlength="2000"></textarea>', true)}
  <label class="check"><input type="checkbox" id="review_out">出站审查 · 发布评论前</label>
  <button class="push" type="button" id="reset_out">恢复出站默认</button>
- <label class="wide">出站审查提示词<textarea id="prompt_out" rows="5" maxlength="2000"></textarea></label>
+ ${field("prompt_out", '<textarea id="prompt_out" rows="5" maxlength="2000"></textarea>', true)}
  <small class="wide" id="reviewHint"></small></section></div>
  <div class="actionbar row"><span class="sub" id="ready" role="status"></span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
+  let activeTip: HTMLElement | undefined;
+  const closeTip = () => {
+    if (activeTip) activeTip.hidden = true;
+    activeTip = undefined;
+  };
+  window.onscroll = window.onresize = closeTip;
+  for (const button of content.querySelectorAll<HTMLButtonElement>(
+    ".field-help",
+  )) {
+    const tip = el(button.getAttribute("aria-describedby")!);
+    const id = tip.id.slice(0, -4);
+    el(id).setAttribute("aria-describedby", tip.id);
+    const hide = () => {
+      tip.hidden = true;
+    };
+    const show = () => {
+      closeTip();
+      activeTip = tip;
+      tip.hidden = false;
+      const rect = button.getBoundingClientRect();
+      const left = Math.min(rect.left, innerWidth - tip.offsetWidth - 12);
+      const top =
+        rect.bottom + 6 + tip.offsetHeight <= innerHeight - 12
+          ? rect.bottom + 6
+          : rect.top - tip.offsetHeight - 6;
+      tip.style.left = Math.max(12, left) + "px";
+      tip.style.top = Math.max(12, top) + "px";
+    };
+    button.onmouseenter = button.onfocus = show;
+    button.onmouseleave = button.onblur = hide;
+    button.onkeydown = (event) => {
+      if (event.key === "Escape") hide();
+    };
+  }
   const fields =
     "repo tag project authors scope poll review_timeout auto browser show_thought debug review_in review_out prompt_in prompt_out".split(
       " ",
