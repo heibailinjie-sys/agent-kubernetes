@@ -57,10 +57,10 @@ export async function command(
 
 export function parseVersion(output: string) {
   const match = stripVTControlCharacters(output).match(
-    /(?<![\w.])v?(\d+\.\d+\.\d+)\b(?!\.\d)/i,
+    /(?<![\w.])v?(\d+\.(?:\d{4}\.\d+\.\d+|\d+\.\d+))\b(?!\.\d)/i,
   );
   if (!match)
-    throw Error("codeagent --version 未返回有效版本号（如 1.2616.02）");
+    throw Error("CodeAgent 未返回有效版本号（如 1.2616.02 或 1.2615.02.05）");
   return match[1];
 }
 async function detect(path: string) {

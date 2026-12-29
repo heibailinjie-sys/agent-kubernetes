@@ -139,9 +139,15 @@ function login(script: string) {
   );
 }
 export async function probe(r: Remote, cwd: string) {
-  return parseVersion(
-    await run(r, login("codeagent --version") + " 2>&1", cwd),
-  );
+  // Discard failed CLI output, but propagate SSH and Docker errors.
+  const version = (flag: string) =>
+    run(r, login(`v=$(codeagent ${flag} 2>&1) && echo "$v" || true`), cwd);
+  const output = await version("--version");
+  try {
+    return parseVersion(output);
+  } catch {
+    return parseVersion(await version("-version"));
+  }
 }
 export function remoteFiles(r: Remote, project: string) {
   return {

@@ -561,7 +561,10 @@ function checkDispatchRules(doc: string) {
   assert.match(doc, /除非用户明确授权本地 Agent 改源码/);
   assert.match(doc, /默认不修改项目源码/);
   assert.match(doc, /不同 Agent 并行执行/);
-  assert.match(doc, /Windows 本机和 Linux 容器合计尽量保持同时活跃的 Agent 不超过 3 个/);
+  assert.match(
+    doc,
+    /Windows 本机和 Linux 容器合计尽量保持同时活跃的 Agent 不超过 3 个/,
+  );
   assert.match(doc, /执行和审查会话，空闲监听不计入/);
   assert.match(doc, /优先分批派发/);
 }
@@ -1086,6 +1089,8 @@ test("CodeAgent 版本与 Windows 带空格的启动路径", async () => {
     parseVersion("\x1b[32mCodeAgent v1.2616.02\x1b[0m"),
     "1.2616.02",
   );
+  assert.equal(parseVersion("1.2615.02.05 (CodeAgentCLI)"), "1.2615.02.05");
+  assert.throws(() => parseVersion("1.2615.02.05.7"));
   assert.throws(() => parseVersion("127.0.0.1"));
   assert.throws(() => parseVersion("not installed"));
   const path = "C:\\Program Files\\codeagent.cmd";
@@ -1293,6 +1298,16 @@ test(
       });
       assert.equal(passwords, 0);
       assert.equal(await probe(r, dir), "1.2616.02");
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/bin/bash
+if [ "$1" = --version ]; then exit 2; fi
+if [ "$1" = -version ]; then echo '1.2615.02.05 (CodeAgentCLI)' >&2; exit; fi
+echo ready-ssh
+exec cat
+`,
+      );
+      assert.equal(await probe(r, dir), "1.2615.02.05");
       const files = remoteFiles(r, dir),
         folder = await files.create(".codeagent-result-3-ab");
       writeFileSync(join(folder, "final.md"), "result\r\n");
