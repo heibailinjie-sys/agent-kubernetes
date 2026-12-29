@@ -320,8 +320,22 @@ function setup() {
       a.send(arg);
       return;
     }
-    if (op === "stop" && a.meta.role === "manual") {
-      a.stop();
+    if (op === "stop") {
+      if (a.closed) return;
+      if (a.meta.role === "manual") a.stop();
+      else {
+        if (!bridge) throw Error("未找到任务监听器");
+        bridge.manualStop(a);
+        for (const other of agents.values()) {
+          if (
+            other !== a &&
+            !other.closed &&
+            other.meta.role !== "manual" &&
+            other.meta.issue === a.meta.issue
+          )
+            other.stop();
+        }
+      }
       return;
     }
     if (op === "export") {

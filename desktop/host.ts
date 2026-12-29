@@ -136,6 +136,7 @@ async function start() {
         dispatched &&
         !manual &&
         !busy &&
+        !secondEsc &&
         activity.capture(conversation, meta.showThought !== false)
       ) {
         p.write("\x0f");
@@ -171,7 +172,12 @@ async function start() {
           : undefined,
     });
   }
+  let secondEsc: ReturnType<typeof setTimeout> | undefined;
+  let stopping = false;
   function stop() {
+    if (stopping) return;
+    stopping = true;
+    clearTimeout(secondEsc);
     try {
       p.kill();
     } finally {
@@ -179,6 +185,7 @@ async function start() {
     }
   }
   p.onExit(() => {
+    clearTimeout(secondEsc);
     send({ exit: true });
     setTimeout(() => process.exit(), 100);
   });
@@ -189,7 +196,7 @@ async function start() {
   });
   function input(m: any) {
     lease = Date.now();
-    if (m.op === "ping") return;
+    if (stopping || m.op === "ping") return;
     if (m.op === "stop") return stop();
     if (
       m.op === "resize" &&
@@ -206,6 +213,10 @@ async function start() {
     }
     if (m.op === "mode" && meta.role !== "review") {
       manual = !!m.manual;
+      if (manual) {
+        clearTimeout(secondEsc);
+        secondEsc = undefined;
+      }
       change(manual ? "人工接管" : "交还程序");
       status();
       return;
@@ -213,32 +224,27 @@ async function start() {
     if (m.op === "pause" && meta.role === "worker") {
       refresh();
       if (manual || busy || info.phase !== "running") return;
-      change("收到远程暂停请求");
-      const confirm = () =>
-        screen().some((l) => /^\s*Press Esc again to interrupt/i.test(l));
-      if (confirm()) {
-        p.write("\x1b");
-        return;
-      }
+      if (secondEsc) return;
+      // Separate writes: two adjacent escape bytes can be parsed as a key sequence.
       p.write("\x1b");
-      let ticks = 0;
-      const check = setInterval(() => {
+      change("远程暂停 · 已发送 Esc 1/2");
+      secondEsc = setTimeout(() => {
+        dirty = true;
         refresh();
+        secondEsc = undefined;
+        change("首次 Esc 后复查 · " + info.label);
         if (
           manual ||
           busy ||
-          info.phase === "interrupted" ||
-          info.phase === "done" ||
-          ++ticks > 20
+          !conn?.writable ||
+          !["running", "unknown"].includes(info.phase)
         ) {
-          clearInterval(check);
+          change("远程暂停 · 状态已变化，取消第二次 Esc");
           return;
         }
-        if (confirm()) {
-          clearInterval(check);
-          p.write("\x1b");
-        }
-      }, 60);
+        p.write("\x1b");
+        change("远程暂停 · 已发送 Esc 2/2");
+      }, 1000);
       return;
     }
     if (m.op === "dispatch") {
@@ -264,6 +270,7 @@ async function start() {
       busy = true;
       p.write("\x1b[200~" + m.text + "\x1b[201~");
       setTimeout(() => {
+        if (stopping) return;
         dispatched = true;
         p.write("\r");
         busy = false;

@@ -75,6 +75,7 @@ export function networkFailure(err: unknown) {
   return "GitHub " + hint + (code ? " · " + code : "");
 }
 class Closed extends Error {}
+class ManualStop extends Error {}
 export class Queue {
   db: DatabaseSync;
   constructor(
@@ -86,9 +87,23 @@ export class Queue {
     this.db.exec(`PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON;
  CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY,n INTEGER);
  CREATE TABLE IF NOT EXISTS jobs(n INTEGER PRIMARY KEY, stamp TEXT, status TEXT);
+ CREATE TABLE IF NOT EXISTS pending_stop(n INTEGER PRIMARY KEY,run TEXT NOT NULL,worker TEXT);
  CREATE TABLE IF NOT EXISTS desktop_cp(n INTEGER PRIMARY KEY,value TEXT NOT NULL);
  UPDATE jobs SET status='queued' WHERE status='desktop';
  UPDATE jobs SET status='legacy' WHERE status='running';`);
+  }
+  cancelLocally(n: number, run: string, worker?: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare("INSERT OR IGNORE INTO pending_stop VALUES(?,?,?)")
+        .run(n, run, worker || null);
+      this.mark(n, "cancelled");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
   }
   cursor() {
     return this.db.prepare("SELECT n FROM cursor WHERE id=1").get()?.n as
@@ -308,9 +323,83 @@ export class Bridge {
     this.stopping = true;
     return this.offline();
   }
+  private current?: {
+    n: number;
+    controller: AbortController;
+    closing: boolean;
+  };
+  private retryStopsAt = 0;
+  manualStop(a: Agent) {
+    const n = a.meta.issue,
+      task = this.current?.n === n ? this.current : undefined;
+    if (!n || a.meta.role === "manual" || this.exit || !this.queue.db.isOpen)
+      throw Error("当前会话没有关联的监听任务");
+    const cp = this.queue.load(n);
+    if (task?.controller.signal.aborted) throw Error("任务已在停止");
+    if (task?.closing || cp.phase === "closing")
+      throw Error("任务已经进入关闭流程");
+    if (!task && cp.id !== a.meta.id) throw Error("会话与当前任务不匹配");
+    const worker = a.meta.role === "worker" ? a.meta.id : cp.id;
+    this.queue.cancelLocally(n, cp.run || uid(), worker);
+    task?.controller.abort(new ManualStop());
+    a.stop();
+    if (worker && worker !== a.meta.id) this.sys.find(worker)?.stop();
+    this.retryStopsAt = 0;
+    this.sys.log("#" + n + " 人工停止，等待同步 GitHub");
+  }
+  async syncStops() {
+    if (Date.now() < this.retryStopsAt) return;
+    const db = this.queue.db;
+    const rows = db.prepare("SELECT * FROM pending_stop").all() as {
+      n: number;
+      run: string;
+      worker: string | null;
+    }[];
+    for (const { n, run, worker } of rows) {
+      try {
+        const agent = worker ? this.sys.find(worker) : undefined;
+        if (agent && !agent.closed) {
+          agent.stop();
+          for (let t = 0; t < 30 && !agent.closed; t++) await sleep(100);
+          if (!agent.closed) throw Error("等待本地会话退出");
+        }
+        const path = "/" + n;
+        const body =
+          "**人工停止** · 本地操作员已终止本次任务。\n\n<!-- codeagent:" +
+          run +
+          ":manual-stop -->";
+        let posted = false;
+        for (let p = 1; !posted; p++) {
+          const comments = await this.api(
+            path + "/comments?per_page=100&page=" + p,
+          );
+          posted = comments.some(
+            (m: any) => m.body?.replace(/\r\n/g, "\n") === body,
+          );
+          if (comments.length < 100) break;
+        }
+        if (!posted) {
+          const result = await this.api(path + "/comments", "POST", { body });
+          if (result.body?.replace(/\r\n/g, "\n") !== body)
+            throw Error("停止通知未确认");
+        }
+        const issue = await this.api(path, "PATCH", {
+          state: "closed",
+          state_reason: "not_planned",
+        });
+        if (issue.state !== "closed") throw Error("关闭未确认");
+        db.prepare("DELETE FROM pending_stop WHERE n=?").run(n);
+        this.sys.log("#" + n + " 已回帖人工停止并关闭 Issue");
+      } catch (e) {
+        this.retryStopsAt = Date.now() + Math.max(5000, this.cfg.poll * 1000);
+        this.sys.log("#" + n + " 人工停止待同步，监听时重试 · " + String(e));
+      }
+    }
+  }
   private async run() {
     let job: Promise<void> | undefined;
     while (!this.exit) {
+      await this.syncStops();
       if (this.stopping && !job) break;
       if (!this.stopping && Date.now() >= this.nextTime) {
         try {
@@ -412,9 +501,14 @@ export class Bridge {
       c = this.cfg,
       sys = this.sys,
       cp = q.load(n);
-    const save = (fields: Check) => q.save(n, Object.assign(cp, fields));
+    const save = (fields: Check) => {
+      signal.throwIfAborted();
+      q.save(n, Object.assign(cp, fields));
+    };
     const controller = new AbortController(),
       signal = controller.signal;
+    const task = { n, controller, closing: false };
+    this.current = task;
     const path = "/" + n;
     const log = (s: string) => sys.log("#" + n + " " + s);
     let worker = cp.id ? sys.find(cp.id) : undefined,
@@ -485,6 +579,7 @@ export class Bridge {
       const posts = await this.api(
         path + "/comments?per_page=100&sort=created&direction=desc",
       );
+      signal.throwIfAborted();
       if (!posts.some((item: any) => item.body === body)) {
         const sent = await this.api(path + "/comments", "POST", { body });
         if (sent.body?.replace(/\r\n/g, "\n") !== body)
@@ -502,7 +597,12 @@ export class Bridge {
         try {
           await verify();
         } catch (e) {
-          if (!(e instanceof RemoteError) && !closing && !this.exit) {
+          if (
+            !(e instanceof RemoteError) &&
+            !closing &&
+            !this.exit &&
+            !signal.aborted
+          ) {
             controller.abort(e);
             worker?.stop();
           }
@@ -810,7 +910,7 @@ export class Bridge {
         log("已通知审查失败，Issue 保持打开，等待人工处理");
         return;
       }
-      closing = true;
+      task.closing = closing = true;
       save({ phase: "closing" });
       const response = await this.api(path, "PATCH", {
         state: "closed",
@@ -820,6 +920,7 @@ export class Bridge {
       q.mark(n, cp.refused ? "refused" : "done");
       log("已回帖并关闭");
     } catch (cause) {
+      if (signal.reason instanceof ManualStop) return;
       if (this.exit) {
         worker = undefined;
         return;
@@ -838,6 +939,7 @@ export class Bridge {
         log("已停止 · " + String(e));
       }
     } finally {
+      if (this.current === task) this.current = undefined;
       if (guard) clearInterval(guard);
       controller.abort();
       worker?.stop();

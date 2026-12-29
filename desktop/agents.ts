@@ -111,8 +111,11 @@ export class Agent {
   }
   async pauseForControl(signal: AbortSignal) {
     if (this.state.manual || this.closed) return false;
-    if (this.state.phase === "running") this.send({ op: "pause" });
-    const until = Date.now() + 6000;
+    if (this.state.phase === "running") {
+      this.send({ op: "pause" });
+      await sleep(1000);
+    }
+    const until = Date.now() + 8000;
     while (Date.now() < until) {
       signal.throwIfAborted();
       const state = this.state;

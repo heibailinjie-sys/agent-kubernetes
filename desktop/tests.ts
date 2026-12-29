@@ -657,7 +657,7 @@ test("controls require original author, exact syntax and an unedited comment", (
     assert.equal(controlCommand({ ...comment, body }, "test"), undefined);
 });
 test(
-  "live worker double Esc, confirmed pause and same-session correction via mock GitHub",
+  "live worker double Esc without an English hint, confirmed pause and same-session correction via mock GitHub",
   { skip: process.platform === "win32", timeout: 22000 },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ak-control-"));
@@ -668,9 +668,9 @@ test(
  process.stdin.setRawMode(true);
  function draw(t){process.stdout.write('\\x1b[2J\\x1b[H'+t+'\\r\\n│ > Anything I can assist you with?\\r\\n│ (Cycle shift+tab) | test | Agent: Standard')}
  draw("hello");
- let esc=0,buf="";
+ let esc=0,buf="",first=0;
  process.stdin.on("data",x=>{
-  if(x.length===1&&x[0]===27){draw(++esc===1?" Running… (1s)\\r\\n Press Esc again to interrupt":"⊘ Interrupted after 2s");return;}
+  if(x.length===1&&x[0]===27){if(++esc===1)first=Date.now();else if(esc===2 && Date.now()-first>=900)draw("⊘ Interrupted after 2s");return;}
   buf+=x;
   if(!buf.endsWith("\\r"))return;
   if(!esc)draw(" Running… (1s)\\r\\n Interrupt esc");
@@ -797,3 +797,148 @@ test("heartbeat waits ten minutes and expires after three missed updates", async
   now += 1800000;
   assert.equal(status.fresh, false);
 });
+
+test(
+  "人工停止终止指定执行进程，重启只补发关闭请求，不重放任务",
+  { skip: process.platform === "win32", timeout: 12000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-cancel-"));
+    const actor = new Agent(metadata("worker", 3, "demo", dir), () => {});
+    const comments: { body: string }[] = [];
+    let attempts = 0;
+    const http: typeof fetch = async (u, opt) => {
+      if (opt?.method === "POST") {
+        const data = JSON.parse(String(opt.body));
+        comments.push(data);
+        return Response.json(data);
+      }
+      if (opt?.method === "PATCH") {
+        assert.deepEqual(JSON.parse(String(opt.body)), {
+          state: "closed",
+          state_reason: "not_planned",
+        });
+        if (++attempts === 1) throw Error("offline");
+        return Response.json({ state: "closed" });
+      }
+      return Response.json(String(u).includes("comments") ? comments : issue);
+    };
+    const system = {
+      ...sys,
+      find: (id: string) => (id === actor.meta.id ? actor : undefined),
+    };
+    let b = new Bridge(cfg, "", dir, system, http);
+    try {
+      await actor.connect("/bin/sh");
+      b.queue.add([], cfg);
+      b.queue.add([issue], cfg);
+      b.queue.save(3, {
+        phase: "active",
+        id: actor.meta.id,
+        run: uid(),
+        started: Date.now(),
+        folder: dir,
+      });
+      const executing = b.execute(3, "v1");
+      await sleep(100);
+      b.manualStop(actor);
+      await executing;
+      await b.syncStops();
+      assert.equal(actor.closed, true);
+      assert.equal(comments.length, 1);
+      assert.match(comments[0].body, /人工停止/);
+      assert.equal(attempts, 1);
+      b.queue.db.close();
+      b = new Bridge(cfg, "", dir, system, http);
+      assert.equal(b.queue.next(), undefined);
+      await b.syncStops();
+      await b.syncStops();
+      assert.equal(comments.length, 1);
+      assert.equal(attempts, 2);
+      assert.equal(
+        b.queue.db.prepare("select status from jobs where n=3").get()?.status,
+        "cancelled",
+      );
+    } finally {
+      actor.stop();
+      b.queue.db.close();
+      rmSync(dir, { recursive: true });
+    }
+  },
+);
+test("人工停止入站审查时，任务不再执行或发布审查失败", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-cancel-review-"));
+  const review = new Agent(metadata("review", 3, "入站", dir), () => {});
+  review.stop = () => {
+    review.closed = true;
+  };
+  const events: string[] = [];
+  const b = new Bridge(cfg, "", dir, sys, async (u, opt) => {
+    if (opt?.method === "POST") {
+      const data = JSON.parse(String(opt.body));
+      events.push(data.body);
+      return Response.json(data);
+    }
+    if (opt?.method === "PATCH") {
+      events.push("closed");
+      return Response.json({ state: "closed" });
+    }
+    return Response.json(String(u).includes("comments") ? [] : issue);
+  });
+  b.review = async (n, dir, text, signal) => {
+    b.manualStop(review);
+    signal.throwIfAborted();
+    return text;
+  };
+  try {
+    b.queue.add([], cfg);
+    b.queue.add([issue], cfg);
+    await b.execute(3, "v1");
+    await b.syncStops();
+    assert.ok(review.closed);
+    assert.equal(events.length, 2);
+    assert.match(events[0], /人工停止/);
+    assert.equal(events[1], "closed");
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test(
+  "首次 Esc 延迟 750 ms 才确认暂停时不会多按一次",
+  { skip: process.platform === "win32", timeout: 12000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-delay-"));
+    const entry = join(dir, "fixture");
+    writeFileSync(
+      entry,
+      `#!/usr/bin/env node
+ process.stdin.setRawMode(true);
+ function draw(t){process.stdout.write('\\x1b[2J\\x1b[H'+t+'\\r\\n│ > Anything I can assist you with?\\r\\n│ (Cycle shift+tab) | test | Agent: Standard')}
+ draw("hello");
+ let presses=0;
+ process.stdin.on("data",x=>{
+  if(x.length===1&&x[0]===27){
+    if(++presses===1)setTimeout(()=>draw("⊘ Interrupted after 2s"),750);
+    else draw("unexpected second key");
+  } else if(x.includes(13))draw(" Running… (1s)\\r\\n Interrupt esc");
+ });
+ `,
+      { mode: 0o755 },
+    );
+    const actor = new Agent(metadata("worker", 3, "demo", dir), () => {});
+    try {
+      await actor.connect(entry);
+      const signal = AbortSignal.timeout(10000);
+      await actor.submit("initial", signal);
+      for (let i = 0; i < 30 && actor.state.phase !== "running"; i++)
+        await sleep(100);
+      assert.equal(await actor.pauseForControl(signal), true);
+      assert.doesNotMatch(actor.history, /unexpected second key/);
+      assert.ok(actor.state.changes.some((l) => l.includes("取消第二次 Esc")));
+    } finally {
+      actor.stop();
+      rmSync(dir, { recursive: true });
+    }
+  },
+);

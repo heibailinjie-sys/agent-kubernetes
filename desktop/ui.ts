@@ -360,8 +360,9 @@ async function terminalWindow() {
           : "程序控制";
     el("toggle").textContent = write ? "交还程序" : "人工接管";
     (el("toggle") as HTMLButtonElement).disabled = review || s.closed;
-    el("end").style.display =
-      s.role === "manual" && !s.closed ? "flex" : "none";
+    el("end").style.display = s.closed ? "none" : "flex";
+    el("end").textContent =
+      s.role === "manual" ? "结束会话" : "人工停止任务 #" + s.issue;
     for (const id of ["send", "esc", "ctrl", "prompt"])
       (el(id) as HTMLButtonElement).disabled = !write;
     term.options.disableStdin = !write;
@@ -424,8 +425,22 @@ async function terminalWindow() {
   el("toggle").onclick = () => input("mode", { manual: !state.manual });
   el("esc").onclick = () => key("\x1b");
   el("ctrl").onclick = () => key("\x03");
-  el("end").onclick = () => {
-    if (confirm("确定结束此手动会话？")) req("stop");
+  el("end").onclick = async () => {
+    const message =
+      state.role === "manual"
+        ? "确定结束此手动会话？"
+        : "人工停止任务 #" +
+          state.issue +
+          "？将退出该任务的执行和审查会话，向 GitHub 回帖「人工停止」并关闭该 Issue。已执行的操作不会撤销。";
+    if (!confirm(message)) return;
+    const button = el("end") as HTMLButtonElement;
+    button.disabled = true;
+    try {
+      await req("stop");
+    } catch (e) {
+      button.disabled = false;
+      throw e;
+    }
   };
   el("export").onclick = async () => {
     const b = term.buffer.active,
