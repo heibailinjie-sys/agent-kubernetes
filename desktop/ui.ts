@@ -257,7 +257,14 @@ async function preferences(profileId?: string, adding = false) {
   content.innerHTML = `<form id="prefs"><div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
  <section class="panel fields"><div class="wide row"><select id="profiles" aria-label="选择 Agent"></select><button type="button" id="add">＋ 新增 Agent</button><button type="button" id="remove">删除配置</button></div>
  <label>运行环境<select id="kind"><option value="local">Windows 本机</option><option value="remote">Linux 容器 · SSH</option></select></label>
- <label>唯一标题标记<input id="tag" placeholder="[local-agent]"></label>
+ <div class="tag-field">
+   <div class="tag-heading">
+     <label for="tag">唯一标题标记</label>
+     <button type="button" class="tag-help" aria-label="什么是唯一标题标记？" aria-describedby="tag-tip">?</button>
+     <span id="tag-tip" role="tooltip">这个标记决定哪个 Agent 接单。每个 Agent 使用不同的标记，填写时保留方括号。<br>例如，标题为「[local-agent] 运行测试」的 GitHub Issue 只会由标记为 [local-agent] 的 Agent 接收。每个标题只放一个标记。</span>
+   </div>
+   <input id="tag" aria-describedby="tag-tip" placeholder="[local-agent]">
+ </div>
  <div id="connection" class="wide fields">
  <label>宿主机 IP<input id="host" placeholder="192.168.1.20"></label>
  <label>SSH 端口<input id="port" type="number" min="1" max="65535"></label>

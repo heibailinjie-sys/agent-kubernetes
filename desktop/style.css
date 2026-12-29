@@ -348,6 +348,7 @@ header {
   grid-template-columns: 1fr 1fr;
   gap: 13px 16px;
 }
+.tag-field,
 .fields label {
   font-size: 13px;
   color: #3c4b66;
@@ -355,6 +356,41 @@ header {
   flex-direction: column;
   gap: 6px;
   min-width: 0;
+}
+.tag-heading {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.tag-help {
+  width: 16px;
+  height: 16px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 50%;
+  border-color: #9daac0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: help;
+}
+#tag-tip {
+  display: none;
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 5px);
+  left: 0;
+  width: min(320px, 100%);
+  padding: 10px 13px;
+  background: #24324b;
+  color: white;
+  line-height: 1.6;
+  border-radius: 8px;
+  box-shadow: 0 4px 16px #18243c26;
+  pointer-events: none;
+}
+.tag-help:is(:hover, :focus-visible) + #tag-tip {
+  display: block;
 }
 .fields label.check,
 .check {
