@@ -1,0 +1,421 @@
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  safeStorage,
+  Menu,
+} from "electron";
+import { join } from "node:path";
+import { readFileSync, writeFileSync, lstatSync } from "node:fs";
+import { homedir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { settings, defaults, Config, Role, Meta } from "./core";
+import { Bridge, System } from "./bridge";
+import { Agent, metadata } from "./agents";
+const windows = new Map<string, BrowserWindow>();
+const agents = new Map<string, Agent>();
+const logs: string[] = [];
+let db: DatabaseSync,
+  c: Config = { ...defaults },
+  token = "",
+  bridge: Bridge | undefined;
+let testing = false,
+  exiting = false;
+const home = join(homedir(), ".codeagent-bridge");
+function log(s: string) {
+  logs.unshift(
+    new Date().toLocaleTimeString("zh-CN", { hour12: false }) + "  " + s,
+  );
+  logs.length = Math.min(80, logs.length);
+}
+function encrypt(text: string) {
+  if (!safeStorage.isEncryptionAvailable())
+    throw Error("Windows 加密服务不可用");
+  return safeStorage.encryptString(text).toString("base64");
+}
+function decrypt(text: string) {
+  return safeStorage.decryptString(Buffer.from(text, "base64"));
+}
+function put(key: string, value: string) {
+  db.prepare("INSERT OR REPLACE INTO kv VALUES(?,?)").run(key, value);
+}
+function get(key: string) {
+  return String(
+    db.prepare("SELECT value FROM kv WHERE key=?").get(key)?.value || "",
+  );
+}
+function remember() {
+  put(
+    "live",
+    encrypt(
+      JSON.stringify(
+        [...agents.values()]
+          .filter(
+            (a) =>
+              !a.closed &&
+              a.meta.role !== "review" &&
+              !(testing && a.meta.role === "worker"),
+          )
+          .map((a) => a.meta),
+      ),
+    ),
+  );
+}
+function open(key: string) {
+  const old = windows.get(key);
+  if (old) {
+    old.restore();
+    old.show();
+    old.focus();
+    return;
+  }
+  const main = key === "home",
+    prefs = key === "settings";
+  const w = new BrowserWindow({
+    title: main
+      ? "Agent Kubernetes"
+      : prefs
+        ? "设置"
+        : agents.get(key)?.meta.title,
+    width: prefs ? 770 : main ? 1190 : 1390,
+    height: prefs ? 850 : 840,
+    minWidth: prefs ? 610 : 850,
+    minHeight: 580,
+    show: false,
+    backgroundColor: "#f5f7fa",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  windows.set(key, w);
+  w.on("page-title-updated", (e) => e.preventDefault());
+  w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  w.webContents.on("will-navigate", (e) => e.preventDefault());
+  w.on("closed", () => windows.delete(key));
+  w.once("ready-to-show", () => w.show());
+  w.on("close", (e) => {
+    if (!main || exiting) return;
+    if (bridge?.listening || [...agents.values()].some((a) => !a.closed)) {
+      const choice = dialog.showMessageBoxSync(w, {
+        type: "question",
+        message: "退出 Agent Kubernetes？",
+        detail:
+          "监听将停止。执行和手动终端最多保留 180 秒，期间重新打开可重连。审查进程会停止。",
+        buttons: ["取消", "退出"],
+        defaultId: 0,
+        cancelId: 0,
+      });
+      if (!choice) {
+        e.preventDefault();
+        return;
+      }
+    }
+    exiting = true;
+    app.quit();
+  });
+  void w.loadFile(join(__dirname, "../desktop/app.html"), { hash: key });
+}
+function attach(meta: Meta) {
+  const a = new Agent(meta, (m) => {
+    const w = windows.get(meta.id);
+    if (w && !w.isDestroyed()) w.webContents.send("frame", m);
+    if (m.exit && !exiting) {
+      log(meta.title + " 已退出");
+      remember();
+      setTimeout(() => {
+        if (!windows.has(meta.id)) agents.delete(meta.id);
+      }, 60000);
+    }
+  });
+  agents.set(meta.id, a);
+  return a;
+}
+const sys: System = {
+  encrypt,
+  decrypt,
+  log,
+  find: (id) => agents.get(id),
+  start: async (role: Role, issue, title, cwd, entry) => {
+    const label = issue ? "#" + issue + " · " + title : title;
+    const a = attach(metadata(role, issue, label, cwd));
+    log("启动 " + label);
+    try {
+      await a.connect(entry);
+      remember();
+      if (role === "manual" || (role === "worker" && c.browser))
+        open(a.meta.id);
+      return a;
+    } catch (e) {
+      a.stop();
+      agents.delete(a.meta.id);
+      log("启动失败 " + String(e));
+      throw e;
+    }
+  },
+};
+async function localTest() {
+  if (testing || bridge?.listening) throw Error("请先停止监听或等待联调完成");
+  if (!c.project) throw Error("请先配置工作目录");
+  const cfg = {
+    ...c,
+    repo: "offline/test",
+    authors: ["offline"],
+    tag: "[test]",
+    scope: c.scope || "仅阅读当前工作目录的 README 并生成报告",
+  };
+  const issue = {
+    number: 1,
+    id: 1,
+    state: "open",
+    updated_at: "test",
+    user: { login: "offline" },
+    title: "本地联调",
+    body: "## CodeAgent v1\n\n### Prompt\n\n仅阅读项目根目录 README.md，用一句话概括用途，不运行命令、不修改业务文件。只允许按协作协议写入本次结果。",
+  };
+  const comments: { body: string }[] = [];
+  const mock: typeof fetch = async (url, opts) => {
+    if (opts?.method === "POST") {
+      const comment = JSON.parse(String(opts.body));
+      comments.push(comment);
+      log("本地预览 · " + comment.body.split("<!--")[0].slice(0, 800));
+      return Response.json(comment);
+    }
+    if (opts?.method === "PATCH") issue.state = "closed";
+    return Response.json(String(url).includes("/comments") ? comments : issue);
+  };
+  const b = new Bridge(cfg, "", home, sys, mock);
+  testing = true;
+  try {
+    b.queue.db.exec(
+      "DELETE FROM desktop_cp; DELETE FROM jobs; DELETE FROM cursor",
+    );
+    b.queue.add([], cfg);
+    b.queue.add([issue], cfg);
+    await b.execute(1, "test");
+  } finally {
+    b.queue.db.close();
+    testing = false;
+  }
+}
+function listen() {
+  if (testing) throw Error("请等待本地联调结束");
+  if (bridge?.listening) return;
+  c = settings(c);
+  if (!(c.repo && c.tag && c.authors.length && c.scope && token && c.project))
+    throw Error("请先填写仓库、标记、作者、范围、项目目录及 GitHub Token");
+  bridge = new Bridge(c, token, home, sys);
+  bridge.start();
+  log("开始监听 " + c.repo);
+}
+function setup() {
+  ipcMain.handle("request", async (event, op: string, arg: any) => {
+    const key = [...windows.entries()].find(
+      ([, w]) => w.webContents === event.sender,
+    )?.[0];
+    if (!key || event.senderFrame !== event.sender.mainFrame)
+      throw Error("窗口不可用");
+    const w = windows.get(key)!;
+    if (key === "home") {
+      switch (op) {
+        case "test":
+          return localTest();
+        case "list":
+          return {
+            testing,
+            agents: [...agents.values()]
+              .filter((a) => !a.closed)
+              .map((a) => a.publicInfo()),
+            repo: c.repo,
+            project: c.project,
+            tag: c.tag,
+            logs,
+            active: bridge?.active,
+            watch: !!bridge?.listening,
+            message:
+              bridge?.stopping && bridge.listening
+                ? "等待当前任务结束"
+                : bridge?.listening
+                  ? bridge.message
+                  : "未监听",
+          };
+        case "open":
+          if (arg === "settings" || agents.has(arg)) open(arg);
+          return;
+        case "listen":
+          if (bridge?.listening) {
+            bridge.stop();
+            log("暂停接单，已开始的任务继续执行");
+          } else listen();
+          return;
+        case "new":
+          if (!c.project) throw Error("请先在设置中选择项目目录");
+          await sys.start("manual", 0, "手动会话", c.project, c.agent);
+          return;
+      }
+    }
+    if (key === "settings") {
+      switch (op) {
+        case "read":
+          return { ...c, hasToken: !!token };
+        case "browse": {
+          const r = await dialog.showOpenDialog(w, {
+            properties: [arg === "project" ? "openDirectory" : "openFile"],
+            filters:
+              arg === "project"
+                ? []
+                : [
+                    {
+                      name: "CodeAgent",
+                      extensions: ["exe", "cmd", "bat", "ps1"],
+                    },
+                  ],
+          });
+          return r.filePaths[0];
+        }
+        case "import": {
+          const r = await dialog.showOpenDialog(w, {
+            properties: ["openFile"],
+            filters: [{ name: "旧配置", extensions: ["json"] }],
+          });
+          if (r.canceled) return;
+          if (lstatSync(r.filePaths[0]).size > 100000)
+            throw Error("配置文件过大");
+          const x = JSON.parse(
+            readFileSync(r.filePaths[0], "utf8").replace(/^\uFEFF/, ""),
+          );
+          return Object.fromEntries(
+            Object.keys(defaults).map((k) => [
+              k,
+              x[k] ?? defaults[k as keyof Config],
+            ]),
+          );
+        }
+        case "save": {
+          if (testing || bridge?.listening)
+            throw Error("请先在主窗口暂停接单并等待当前任务完成");
+          const next = settings(arg);
+          const nextToken = arg.clear ? "" : arg.token?.trim() || token;
+          if (
+            next.auto &&
+            !(
+              next.repo &&
+              next.tag &&
+              next.authors.length &&
+              next.scope &&
+              nextToken &&
+              next.project
+            )
+          )
+            throw Error("自动监听需要完整设置和 Token");
+          const secret = nextToken ? encrypt(nextToken) : "";
+          put("settings", JSON.stringify({ config: next, secret }));
+          c = next;
+          token = nextToken;
+          log("设置已保存");
+          setTimeout(() => w.close(), 100);
+          return true;
+        }
+      }
+    }
+    const a = agents.get(key);
+    if (!a) throw Error("会话已结束");
+    if (op === "snapshot") return { status: a.publicInfo(), data: a.history };
+    if (
+      op === "input" &&
+      ["resize", "mode", "key", "prompt"].includes(arg.op)
+    ) {
+      if (a.meta.role === "review") throw Error("审查窗口仅可观察");
+      a.send(arg);
+      return;
+    }
+    if (op === "stop" && a.meta.role === "manual") {
+      a.stop();
+      return;
+    }
+    if (op === "export") {
+      const result = await dialog.showSaveDialog(w, {
+        defaultPath: "CodeAgent-" + Date.now() + ".txt",
+        filters: [{ name: "文本", extensions: ["txt"] }],
+      });
+      if (result.filePath)
+        writeFileSync(result.filePath, "\uFEFF" + String(arg), "utf8");
+      return !!result.filePath;
+    }
+    throw Error("操作不可用");
+  });
+}
+async function init() {
+  Menu.setApplicationMenu(null);
+  db = new DatabaseSync(join(app.getPath("userData"), "workspace.db"));
+  db.exec(
+    "PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
+  );
+  const raw = get("settings");
+  if (raw) {
+    const saved = JSON.parse(raw);
+    c = saved.config;
+    try {
+      if (saved.secret) token = decrypt(saved.secret);
+    } catch {
+      log("凭据解密失败，请重新设置 Token");
+    }
+  }
+  setup();
+  const live = get("live");
+  if (live)
+    try {
+      const prev: Meta[] = JSON.parse(decrypt(live));
+      await Promise.all(
+        prev.map(async (m) => {
+          const a = attach(m);
+          try {
+            await a.connect();
+            log("重连 " + m.title);
+          } catch {
+            agents.delete(m.id);
+            log(m.title + " 无法恢复");
+          }
+        }),
+      );
+      remember();
+    } catch {
+      log("历史会话恢复失败，请核查原任务");
+    }
+  open("home");
+  setInterval(() => {
+    for (const a of agents.values())
+      if (!a.closed && a.socket?.writable) a.send({ op: "ping" });
+  }, 2500);
+  if (c.auto || [...agents.values()].some((a) => a.meta.role === "worker"))
+    try {
+      listen();
+    } catch (e) {
+      log(String(e));
+    }
+}
+if (!app.requestSingleInstanceLock()) app.quit();
+else {
+  app.on("second-instance", () => {
+    if (windows.has("home")) open("home");
+  });
+  app.on("before-quit", () => {
+    exiting = true;
+    bridge?.shutdown();
+    for (const a of agents.values())
+      if (a.meta.role === "review" || (testing && a.meta.role === "worker"))
+        a.stop();
+  });
+  app
+    .whenReady()
+    .then(init)
+    .catch((e) => {
+      dialog.showErrorBox("启动失败", String(e));
+      app.quit();
+    });
+}

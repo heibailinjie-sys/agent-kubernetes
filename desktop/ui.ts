@@ -1,0 +1,415 @@
+declare const desk: {
+  request: (op: string, arg?: any) => Promise<any>;
+  frames: (fn: (msg: any) => void) => void;
+};
+declare const Terminal: any, FitAddon: any;
+const el = (id: string) => document.getElementById(id)!;
+const content = el("app"),
+  route = location.hash.slice(1);
+const icons: Record<string, string> = {
+  logo: "M4 6l8-4 8 4-8 4-8-4zm0 6 8 4 8-4M4 17l8 4 8-4",
+  gear: "M9 4l1-2h4l1 2 2 1 2-.3 2 3.6-1.5 1.6v4l1.5 1.6-2 3.6-2-.3-2 1-1 2h-4l-1-2-2-1-2 .3-2-3.6 1.5-1.6v-4L3 8.3l2-3.6 2 .3z M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
+  plus: "M5 12h14M12 5v14",
+  terminal: "M4 6l6 6-6 6m9 0h7",
+  arrow: "M9 6l6 6-6 6",
+  repo: "M5 5a2 2 0 0 1 2-2h12v18H7a2 2 0 0 1-2-2V5zm0 14a2 2 0 0 1 2-2h12M10 3v8l2-2 2 2V3",
+  shield: "M12 2l8 3v6q0 7-8 11-8-4-8-11V5l8-3zm-4 10 3 3 5-6",
+  time: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2",
+  download: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
+};
+function icon(key: string, size = 17) {
+  return (
+    '<svg width="' +
+    size +
+    '" height="' +
+    size +
+    '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="' +
+    icons[key] +
+    '"/></svg>'
+  );
+}
+const esc = (s: any) =>
+  String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+let timeout: number;
+function toast(msg: string) {
+  el("toast").hidden = false;
+  el("toast").textContent = msg.replace(
+    /^Error invoking remote method.*?Error: /,
+    "",
+  );
+  clearTimeout(timeout);
+  timeout = window.setTimeout(() => (el("toast").hidden = true), 5000);
+}
+window.onunhandledrejection = (e) =>
+  toast(e.reason.message || String(e.reason));
+const req = desk.request;
+const roleName = (role: string) =>
+  (({ manual: "手动会话", worker: "Issue 执行", review: "独立审查" }) as any)[
+    role
+  ];
+function badge(a: any) {
+  return (
+    '<span class="pill ' +
+    (a.closed
+      ? ""
+      : a.phase === "running"
+        ? "live"
+        : a.phase === "idle"
+          ? "purple"
+          : "amber") +
+    '">' +
+    esc(a.closed ? "已退出" : a.label) +
+    "</span>"
+  );
+}
+function events(items: string[]) {
+  return items
+    .map(
+      (l) =>
+        '<div class="event"><time>' +
+        esc(l.slice(0, 8)) +
+        "</time><span>" +
+        esc(l.slice(8)) +
+        "</span></div>",
+    )
+    .join("");
+}
+function home() {
+  content.innerHTML = `<header><div class="brand"><span class="mark">${icon("logo", 24)}</span>Agent Kubernetes</div><button class="push bare" id="test">本地联调</button><button class="bare" id="settings">${icon("gear")} 设置</button><button class="primary" id="create">${icon("plus")} 新建会话</button></header>
+ <div class="content"><section class="panel source row"><div class="sq">${icon("repo", 22)}</div><div class="slim"><h2 id="repo" class="cut"></h2><small id="path" class="cut"></small></div><span id="listener" class="pill push"></span><button id="listen">开始监听</button></section>
+ <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
+ <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
+ <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>已启动</span><span></span></div><div id="rows"></div></section>
+ <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
+  let filter = "all",
+    last: any;
+  const prefs = () => req("open", "settings");
+  el("settings").onclick = prefs;
+  el("test").onclick = () => {
+    if (!last?.project) return prefs();
+    if (
+      confirm(
+        "调用实际 CodeAgent 阅读项目 README，测试两次审查与执行。只在本地预览回帖，不连接 GitHub。",
+      )
+    )
+      req("test");
+  };
+  el("listen").onclick = () => (last?.repo ? req("listen") : prefs());
+  el("create").onclick = async () => {
+    if (!last?.project) return prefs();
+    const b = el("create") as HTMLButtonElement;
+    b.disabled = true;
+    try {
+      await req("new");
+    } finally {
+      b.disabled = false;
+    }
+  };
+  document.querySelectorAll<HTMLButtonElement>(".tabs button").forEach(
+    (b) =>
+      (b.onclick = () => {
+        document.querySelector(".tabs .sel")?.classList.remove("sel");
+        b.classList.add("sel");
+        filter = b.dataset.filter!;
+        render(last);
+      }),
+  );
+  el("rows").onclick = (e) => {
+    const b = (e.target as Element).closest("button");
+    if (b?.dataset.id) req("open", b.dataset.id);
+    else if (b?.id === "config") prefs();
+  };
+  function render(d: any) {
+    if (!d) return;
+    (el("test") as HTMLButtonElement).disabled = d.testing || d.watch;
+    el("test").textContent = d.testing ? "联调中…" : "本地联调";
+    el("repo").textContent = d.repo
+      ? d.repo + "   " + d.tag
+      : "尚未配置 GitHub 仓库";
+    el("path").textContent =
+      d.project || "选择工作目录，配置 CodeAgent 和 Issue 监听";
+    el("listener").className =
+      "pill push " +
+      (d.watch ? (d.message.includes("已连接") ? "green" : "amber") : "");
+    el("listener").textContent = d.message;
+    el("listen").textContent = d.watch
+      ? "暂停接单"
+      : d.repo
+        ? "开始监听"
+        : "前往设置";
+    const sorted = d.agents.sort(
+      (a: any, b: any) =>
+        Number(b.phase === "running") - Number(a.phase === "running") ||
+        b.created - a.created,
+    );
+    el("count").textContent =
+      sorted.length +
+      " 个活跃  ·  " +
+      sorted.filter((a: any) => a.phase === "running").length +
+      " 个运行中";
+    const rows = sorted.filter(
+      (a: any) =>
+        filter === "all" ||
+        (filter === "manual" ? a.manual : a.phase === "running"),
+    );
+    const html =
+      rows
+        .map((a: any) => {
+          const secs = Math.floor((Date.now() - a.created) / 1000);
+          const duration = [
+            Math.floor(secs / 3600),
+            Math.floor(secs / 60) % 60,
+            secs % 60,
+          ]
+            .map((x) => ("0" + x).slice(-2))
+            .join(":");
+          return `<button data-id="${esc(a.id)}" class="item ${a.phase === "running" ? "busy" : ""}"><span class="row slim"><span class="sq">${icon(a.role === "review" ? "shield" : "terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>PID ${a.pid || "…"} · ${a.manual ? "人工控制" : a.role === "review" ? "只读" : "程序控制"}</small></span></span><span>${roleName(a.role)}</span><span>${badge(a)}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${duration}</time>${icon("arrow")}</button>`;
+        })
+        .join("") ||
+      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "all" ? "暂无活跃会话" : "没有符合条件的会话"}</h2><p>${!d.project ? "先设置本地项目目录。之后可手动启动，或从 GitHub 接收任务。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "可新建手动会话，或开启 Issue 监听。"}</p>${!d.project ? '<button id="config" class="primary">配置工作目录</button>' : ""}</div>`;
+    if (el("rows").innerHTML !== html && !el("rows").matches(":active"))
+      el("rows").innerHTML = html;
+    el("events").innerHTML = events(d.logs) || "<small>暂无活动</small>";
+  }
+  async function update() {
+    last = await req("list");
+    render(last);
+  }
+  update();
+  setInterval(update, 950);
+}
+async function preferences() {
+  const pathField = (k: string, label: string, placeholder: string) =>
+    `<label class="wide">${label}<span class="row"><input id="${k}" placeholder="${placeholder}"><button type="button" data-pick="${k}">浏览…</button></span></label>`;
+  content.innerHTML = `<form id="prefs"><div class="settings"><div class="row"><h1>设置</h1><button type="button" id="import" class="push">导入旧配置</button></div>
+ <section class="panel fields"><h2 class="wide">本地环境</h2>
+ ${pathField("project", "项目目录", "选择 CodeAgent 工作目录")}${pathField("agent", "CodeAgent 入口", "留空从 PATH 查找 codeagent")}${pathField("review_agent", "审查入口", "留空沿用执行入口")}
+ <label>审查超时（秒）<input type="number" min="5" max="600" id="review_timeout" required></label><label class="check"><input type="checkbox" id="browser">自动打开执行窗口</label></section>
+ <section class="panel fields"><h2 class="wide">GitHub Issue 监听</h2>
+ <label>仓库<input id="repo" placeholder="owner/repository"></label><label>标题标记<input id="tag" placeholder="[local-agent]"></label>
+ <label class="wide">允许派单的 GitHub 用户名<input id="authors" placeholder="多个用户名用逗号分隔"></label>
+ <label class="wide">项目授权范围<textarea rows="2" id="scope" placeholder="允许处理的代码、文档和实验范围"></textarea></label>
+ <label>轮询间隔（秒）<input type="number" min="5" max="300" id="poll" required></label><label class="check"><input type="checkbox" id="auto">应用启动时自动监听</label>
+ <label class="wide">GitHub Token<input id="token" type="password" autocomplete="new-password" placeholder="仅监听 GitHub 时需要 Issues 读写权限"></label>
+ <label class="check wide" id="clearbox"><input type="checkbox" id="clear">清除已保存的 Token</label></section></div>
+ <div class="actionbar row"><span class="sub">设置保存在本机，Token 使用系统加密保存</span><button type="button" class="push" id="cancel">取消</button><button class="primary">保存设置</button></div></form>`;
+  const fields =
+    "repo tag project agent review_agent authors scope poll review_timeout auto browser".split(
+      " ",
+    );
+  const input = (k: string) => el(k) as HTMLInputElement;
+  function fill(c: any) {
+    for (const k of fields) {
+      const f = input(k);
+      if (f.type === "checkbox") f.checked = !!c[k];
+      else f.value = k === "authors" ? c[k].join(", ") : c[k];
+    }
+  }
+  const data = await req("read");
+  fill(data);
+  if (data.hasToken) input("token").placeholder = "已加密保存，留空保留原值";
+  else el("clearbox").style.display = "none";
+  el("cancel").onclick = () => window.close();
+  el("import").onclick = async () => {
+    const c = await req("import");
+    if (c) {
+      fill(c);
+      toast("已填入配置，请核对后保存");
+    }
+  };
+  document.querySelectorAll<HTMLButtonElement>("[data-pick]").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const k = b.dataset.pick!,
+          v = await req("browse", k);
+        if (v) input(k).value = v;
+      }),
+  );
+  el("prefs").onsubmit = async (e) => {
+    e.preventDefault();
+    const c: any = {};
+    for (const k of fields.concat("token", "clear")) {
+      const f = input(k);
+      c[k] =
+        f.type === "checkbox"
+          ? f.checked
+          : f.type === "number"
+            ? Number(f.value)
+            : k === "authors"
+              ? f.value.split(/[,，\s]+/).filter(Boolean)
+              : f.value;
+    }
+    await req("save", c);
+  };
+}
+async function terminalWindow() {
+  content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 class="cut" id="title"></h2><small id="pid"></small></div><div class="push" id="phase"></div><label class="check sub"><input type="checkbox" id="history">含回滚历史</label><button id="export">${icon("download")} 导出文本</button></header>
+ <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span id="model"></span><span class="push" id="dims"></span></div><div id="screen"></div><form class="row compose"><input id="prompt" placeholder="请输入单行指令"><button class="primary" id="send">发送 ↵</button></form><div class="sub note" id="hint"></div></section>
+ <aside class="panel"><div class="block"><h2>会话控制</h2><p id="mode"></p><button id="toggle" class="primary"></button><button id="esc">发送 Esc</button><button id="ctrl">发送 Ctrl+C</button><button class="danger" id="end">结束会话</button></div>
+ <div class="block"><h2>会话信息</h2><p class="wrap" id="metrics"></p><small>工作目录</small><p id="cwd"></p></div><div class="block"><h2>状态变化</h2><p id="changes" class="wrap"></p></div></aside></div>`;
+  const term = new Terminal({
+    fontFamily: 'Consolas, "Liberation Mono", monospace',
+    fontSize: 14,
+    cols: 142,
+    rows: 42,
+    lineHeight: 1.32,
+    scrollback: 5000,
+    cursorBlink: true,
+    disableStdin: true,
+    theme: {
+      background: "#101827",
+      foreground: "#dfebfc",
+      green: "#60ddb2",
+      cyan: "#76cdff",
+    },
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(el("screen"));
+  let state: any;
+  const input = (op: string, other = {}) => req("input", { op, ...other });
+  const key = (text: string) => input("key", { text });
+  const prompt = el("prompt") as HTMLInputElement;
+  function render(s: any) {
+    state = s;
+    el("title").textContent = s.title;
+    el("pid").textContent = roleName(s.role) + "  ·  PID " + s.pid;
+    el("model").textContent = s.model || "CodeAgent";
+    el("phase").innerHTML = badge(s);
+    const write = s.manual && !s.closed,
+      review = s.role === "review";
+    el("mode").textContent = s.closed
+      ? "已断开"
+      : review
+        ? "审查会话只读"
+        : write
+          ? "人工控制"
+          : "程序控制";
+    el("toggle").textContent = write ? "交还程序" : "人工接管";
+    (el("toggle") as HTMLButtonElement).disabled = review || s.closed;
+    el("end").style.display =
+      s.role === "manual" && !s.closed ? "flex" : "none";
+    for (const id of ["send", "esc", "ctrl", "prompt"])
+      (el(id) as HTMLButtonElement).disabled = !write;
+    term.options.disableStdin = !write;
+    el("hint").textContent = s.closed
+      ? "终端已结束，仍可导出画面。"
+      : review
+        ? "独立审查中，关闭窗口不会中断审查。"
+        : write
+          ? "支持直接在终端输入。运行中按 Enter 可能将指令排队。"
+          : "接管后可输入。关闭窗口会保留会话。";
+    el("metrics").textContent =
+      [
+        s.detail,
+        s.context && "上下文  " + s.context,
+        s.runtime && "运行  " + s.runtime,
+        s.credit && "Credit  " + s.credit,
+        s.tools?.join(" · "),
+      ]
+        .filter(Boolean)
+        .join("\n") || "暂无统计";
+    el("cwd").textContent = s.cwd;
+    el("changes").textContent = s.changes.join("\n");
+  }
+  let buffering = true;
+  const early: any[] = [];
+  function receive(m: any) {
+    if (m.data) term.write(m.data);
+    if (m.status) render(m.status);
+    if (m.error) toast(m.error);
+    if (m.exit) render({ ...state, closed: true });
+  }
+  desk.frames((m) => (buffering ? early.push(m) : receive(m)));
+  const initial = await req("snapshot");
+  term.resize(initial.status.cols, initial.status.rows);
+  receive(initial);
+  buffering = false;
+  for (const m of early) if (!m.data) receive(m);
+  term.onData((text: string) => {
+    if (state.manual && !state.closed) key(text);
+  });
+  function fitTerm() {
+    if (state.role !== "manual") {
+      term.resize(state.cols, state.rows);
+      term.options.fontSize = Math.max(
+        8,
+        Math.min(
+          14,
+          Math.floor(el("screen").clientWidth / (state.cols * 0.64)),
+          Math.floor(el("screen").clientHeight / (state.rows * 1.5)),
+        ),
+      );
+    } else {
+      fit.fit();
+      if (!state.closed) input("resize", { cols: term.cols, rows: term.rows });
+    }
+    el("dims").textContent = term.cols + " × " + term.rows;
+  }
+  new ResizeObserver(fitTerm).observe(el("screen"));
+  fitTerm();
+  el("toggle").onclick = () => input("mode", { manual: !state.manual });
+  el("esc").onclick = () => key("\x1b");
+  el("ctrl").onclick = () => key("\x03");
+  el("end").onclick = () => {
+    if (confirm("确定结束此手动会话？")) req("stop");
+  };
+  el("export").onclick = async () => {
+    const b = term.buffer.active,
+      rows = [
+        new Date().toISOString(),
+        term.cols + " × " + term.rows,
+        "光标 " + (b.cursorY + 1) + " 行 " + (b.cursorX + 1) + " 列",
+        "===== 当前可见屏幕 =====",
+      ];
+    for (let i = 0; i < term.rows; i++)
+      rows.push(b.getLine(b.viewportY + i)?.translateToString(true) || "");
+    const colors = new Map<string, number>();
+    const bg = (c: any) => c.getBgColorMode() + "-" + c.getBgColor();
+    for (let i = 0; i < term.rows; i++)
+      for (let j = 0; j < term.cols; j++) {
+        const cell = b.getLine(b.viewportY + i)?.getCell(j);
+        if (cell) colors.set(bg(cell), (colors.get(bg(cell)) || 0) + 1);
+      }
+    const base = [...colors].sort((a, b) => b[1] - a[1])[0]?.[0];
+    const marks: string[] = [];
+    for (let i = 0; i < term.rows; i++) {
+      let from = -1;
+      for (let j = 0; j <= term.cols; j++) {
+        const cell =
+          j < term.cols ? b.getLine(b.viewportY + i)?.getCell(j) : null;
+        const on = cell && (cell.isInverse() || bg(cell) !== base);
+        if (on && from < 0) from = j;
+        if (!on && from >= 0) {
+          marks.push(
+            "第 " + (i + 1) + " 行，第 " + (from + 1) + "–" + j + " 列",
+          );
+          from = -1;
+        }
+      }
+    }
+    if (marks.length) rows.push("===== 反色或背景高亮 =====", ...marks);
+    if ((el("history") as HTMLInputElement).checked) {
+      const normal = term.buffer.normal;
+      rows.push("===== 回滚历史 =====");
+      for (let i = 0; i < normal.length; i++)
+        rows.push(normal.getLine(i)?.translateToString(true) || "");
+    }
+    if (await req("export", rows.join("\r\n")))
+      toast("已导出，请核对敏感信息后再分享");
+  };
+  document.querySelector("form")!.onsubmit = async (e) => {
+    e.preventDefault();
+    if (prompt.value.trim()) {
+      await input("prompt", { text: prompt.value });
+      prompt.value = "";
+    }
+  };
+}
+if (route === "settings") preferences();
+else if (route === "home") home();
+else terminalWindow();

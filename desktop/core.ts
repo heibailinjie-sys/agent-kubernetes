@@ -1,0 +1,224 @@
+import { createHash, randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { statSync } from "node:fs";
+export const uid = () => randomBytes(16).toString("hex");
+export const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+export const sleep = (ms: number) =>
+  new Promise<void>((r) => setTimeout(r, ms));
+export type Config = {
+  repo: string;
+  tag: string;
+  project: string;
+  scope: string;
+  authors: string[];
+  agent: string;
+  review_agent: string;
+  review_timeout: number;
+  browser: boolean;
+  auto: boolean;
+  poll: number;
+};
+export const defaults: Config = {
+  repo: "",
+  tag: "",
+  project: "",
+  scope: "",
+  authors: [],
+  agent: "",
+  review_agent: "",
+  review_timeout: 45,
+  browser: true,
+  auto: false,
+  poll: 5,
+};
+export function settings(input: any): Config {
+  const c: any = { ...defaults };
+  for (const key of Object.keys(c)) {
+    const x = input[key] ?? c[key];
+    if (typeof x !== typeof c[key]) throw Error("设置类型不正确 " + key);
+    c[key] = typeof x === "string" ? x.trim() : x;
+  }
+  if (
+    !Array.isArray(c.authors) ||
+    c.authors.some((v: unknown) => typeof v !== "string" || !/^[\w-]+$/.test(v))
+  )
+    throw Error("请检查允许派单的 GitHub 用户名");
+  if (c.repo && !/^[\w.-]+\/[\w.-]+$/.test(c.repo))
+    throw Error("仓库格式为 owner/repository");
+  if (c.tag && !/^\[[\w.-]+\]$/.test(c.tag))
+    throw Error("标记需含方括号，如 [local-agent]");
+  if (
+    !Number.isInteger(c.poll) ||
+    c.poll < 5 ||
+    c.poll > 300 ||
+    !Number.isInteger(c.review_timeout) ||
+    c.review_timeout < 5 ||
+    c.review_timeout > 600
+  )
+    throw Error("轮询间隔为 5–300 秒，审查超时为 5–600 秒");
+  for (const [label, p, folder] of [
+    ["项目", c.project, true],
+    ["执行入口", c.agent, false],
+    ["审查入口", c.review_agent, false],
+  ] as const) {
+    if (
+      p &&
+      (!isAbsolute(p) ||
+        !(folder
+          ? statSync(p, { throwIfNoEntry: false })?.isDirectory()
+          : statSync(p, { throwIfNoEntry: false })?.isFile()))
+    )
+      throw Error(label + "路径无效，请重新选择");
+  }
+  return c;
+}
+export function parseIssue(issue: any, c: Config) {
+  if (
+    issue.pull_request ||
+    issue.state !== "open" ||
+    !issue.title.includes(c.tag) ||
+    !c.authors.some((a) => a.toLowerCase() === issue.user.login.toLowerCase())
+  )
+    throw Error("Issue 已关闭或作者、标记不匹配");
+  const body = String(issue.body || "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  const m = /^## CodeAgent v1\n+### Prompt\n+([\s\S]+)$/.exec(body);
+  if (
+    !m?.[1].trim() ||
+    Buffer.byteLength(body) > 10000 ||
+    /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(body)
+  )
+    throw Error("Issue 正文格式错误或过长");
+  return m[1].trim();
+}
+export function identify(lines: string[]) {
+  const text = lines.join("\n"),
+    pick = (re: RegExp) => text.match(re)?.[1]?.trim() || "";
+  const model = pick(/Cycle shift\+tab\)\s*\|\s*([^|\n]+)\|\s*Agent:/);
+  const metrics = {
+    model,
+    context: pick(/Context +([\d.kKM]+\s*\([\d.]+%\))/),
+    runtime: pick(/Runtime +([\d:]+)/),
+    credit: pick(/Credit +([\d.]+)/),
+  };
+  const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
+  const status = (phase: string, label: string, detail = "") => ({
+    ...metrics,
+    phase,
+    label,
+    detail,
+  });
+  if (/Navigate ↑↓.*Select enter.*Close esc/.test(text))
+    return status("menu", "模型菜单");
+  const running = (i < 0 ? lines : lines.slice(Math.max(0, i - 10), i)).find(
+    (l) => /^\s*[⠀-⣿]?\s*Running(?:…|\.\.\.)/.test(l),
+  );
+  if (
+    running ||
+    /补充指令（Enter 排队/.test(lines[i]) ||
+    /^\s*Interrupt esc/m.test(text)
+  )
+    return status("running", "运行中", running?.match(/\([^)]+\)/)?.[0]);
+  if (i < 0 || !lines.slice(i, i + 7).some((l) => l.includes("Agent:")))
+    return status("unknown", "待确认");
+  if (/^\s*│\s*>\s*\//.test(lines[i])) return status("command", "命令候选");
+  if (!lines[i].includes("Anything I can assist you with?"))
+    return status("draft", "已有草稿");
+  for (let j = i - 1; j >= 0; j--) {
+    if (/^\s*┃/.test(lines[j])) break;
+    if (/^\s*⊘ Interrupted after/.test(lines[j]))
+      return status("interrupted", "已中断");
+    if (/^\s*❖ Worked for/.test(lines[j]))
+      return status("done", "已完成", lines[j].split("·")[0].trim());
+  }
+  return status("idle", "等待输入");
+}
+export type Role = "worker" | "review" | "manual";
+export type Meta = {
+  id: string;
+  title: string;
+  role: Role;
+  cwd: string;
+  issue: number;
+  created: number;
+  pipe: string;
+  secret: string;
+};
+export type Status = ReturnType<typeof identify> & {
+  manual: boolean;
+  pid: number;
+  tools: string[];
+  changes: string[];
+  cols: number;
+  rows: number;
+};
+export function scrub(text: string) {
+  return text
+    .replace(
+      /-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g,
+      "[已脱敏]",
+    )
+    .replace(
+      /^.*(?:password|passwd|密码|secret|api[_ -]?key|authorization|access[_ -]?token|cookie|口令|密钥|令牌|\btoken\b)["' \t]*[:：=].*$/gim,
+      "[已脱敏]",
+    )
+    .replace(
+      /(?:github_pat_|gh[pousr]_|sk-)[a-z0-9_-]{12,}|bearer +[^\s]+/gi,
+      "[已脱敏]",
+    );
+}
+export function pieces(text: string) {
+  const parts: string[] = [];
+  let part = "";
+  for (const line of text.split(/(?<=\n)/)) {
+    if (Buffer.byteLength(line) > 8500) throw Error("单行超过 8500 字节");
+    if (Buffer.byteLength(part + line) > 8500) {
+      parts.push(part);
+      part = "";
+    }
+    part += line;
+  }
+  if (part) parts.push(part);
+  return parts;
+}
+export class Refused extends Error {}
+export function decision(
+  screen: string,
+  nonce: string,
+  dir: string,
+  text: string,
+) {
+  const hits = [
+    ...screen.matchAll(
+      new RegExp(
+        "^\\s*CA" +
+          nonce +
+          " (PASS|DENY (?:SCOPE|SECRET|DELETE|OTHER)|MASK [0-9,]+)(?=\\s|$)",
+        "gm",
+      ),
+    ),
+  ];
+  if (hits.length !== 1) throw Error("审查未返回唯一有效判定");
+  const [verdict, arg] = hits[0][1].split(" ");
+  if (verdict === "PASS") return text;
+  if (verdict === "DENY")
+    throw new Refused(
+      (
+        {
+          SCOPE: "项目范围外操作",
+          DELETE: "未授权的删除",
+          SECRET: "涉及凭据",
+          OTHER: "意图不明",
+        } as any
+      )[arg],
+    );
+  if (dir !== "out") throw Error("入站指令禁止改写");
+  const lines = text.split("\n");
+  for (const n of arg.split(",").map(Number)) {
+    if (!Number.isInteger(n) || n < 1 || n > lines.length)
+      throw Error("脱敏范围无效");
+    lines[n - 1] = "[已脱敏]";
+  }
+  return lines.join("\n");
+}

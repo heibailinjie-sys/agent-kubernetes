@@ -1,0 +1,58 @@
+{
+  "name": "agent-kubernetes",
+  "productName": "Agent Kubernetes",
+  "version": "1.0.0",
+  "private": true,
+  "main": "dist/main.js",
+  "description": "Desktop console for CodeAgent and GitHub Issues",
+  "author": "agent-kubernetes contributors",
+  "scripts": {
+    "build": "tsc",
+    "start": "npm run build && electron .",
+    "test": "npm run build && node --test dist/tests.js",
+    "win": "npm run build && electron-builder --win portable --x64"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/headless": "6.0.0",
+    "@xterm/xterm": "6.0.0",
+    "node-pty": "1.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "electron": "45.8.2",
+    "electron-builder": "26.0.12",
+    "prettier": "^3.6.2",
+    "typescript": "5.9.3"
+  },
+  "build": {
+    "appId": "io.agentkubernetes.desktop",
+    "npmRebuild": false,
+    "asar": false,
+    "files": [
+      "dist/*.js",
+      "!dist/tests.js",
+      "desktop/*.html",
+      "desktop/*.css",
+      "!node_modules/node-pty/prebuilds/!(*win32-x64*)/**/*",
+      "!node_modules/node-pty/prebuilds/**/*.pdb",
+      "!node_modules/node-pty/deps/**/*",
+      "!node_modules/node-pty/third_party/**/*",
+      "!node_modules/**/*.map",
+      "!node_modules/node-pty/src/**/*",
+      "!node_modules/node-pty/build/**/*"
+    ],
+    "win": {
+      "target": "portable",
+      "signAndEditExecutable": false,
+      "artifactName": "Agent-Kubernetes-${version}-x64.exe"
+    },
+    "directories": {
+      "output": "release"
+    },
+    "electronLanguages": [
+      "en-US",
+      "zh-CN"
+    ]
+  }
+}

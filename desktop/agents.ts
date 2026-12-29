@@ -1,0 +1,146 @@
+import { createConnection, Socket } from "node:net";
+import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
+import { join } from "node:path";
+
+import { Meta, Role, Status, uid, sleep, identify } from "./core";
+export class Agent {
+  socket?: Socket;
+  history = "";
+  screen = "";
+  error = "";
+  closed = false;
+  state: Status & { ready?: boolean };
+  constructor(
+    public meta: Meta,
+    public notify: (message: any) => void,
+  ) {
+    this.state = {
+      ...identify([]),
+      manual: meta.role === "manual",
+      tools: [],
+      pid: 0,
+      cols: 142,
+      rows: 42,
+      changes: [],
+    };
+  }
+  publicInfo() {
+    const { pipe, secret, ...summary } = this.meta;
+    return {
+      ...summary,
+      ...this.state,
+      closed: this.closed,
+      error: this.error,
+    };
+  }
+  async connect(entry?: string) {
+    let failure = "";
+    if (entry !== undefined) {
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+      const child = spawn(process.execPath, [join(__dirname, "host.js")], {
+        env,
+        detached: true,
+        windowsHide: true,
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+      child.stdin!.on("error", () => {});
+      child.stdin!.end(JSON.stringify({ ...this.meta, entry }));
+      child.stderr!.on(
+        "data",
+        (data) => (failure += String(data).slice(0, 400)),
+      );
+      child.on("error", (e) => (failure = e.message));
+      child.unref();
+      (child.stderr as any).unref?.();
+    }
+    const until = Date.now() + (entry === undefined ? 1800 : 10000);
+    while (Date.now() < until) {
+      const s =
+        process.platform === "win32"
+          ? createConnection(this.meta.pipe)
+          : createConnection(Number(this.meta.pipe), "127.0.0.1");
+      const ok = await new Promise<boolean>((res) => {
+        s.once("error", () => res(false));
+        s.once("connect", () => res(true));
+      });
+      if (!ok) {
+        s.destroy();
+        await sleep(120);
+        continue;
+      }
+      this.socket = s;
+      s.on("close", () => {
+        if (!this.closed) {
+          this.closed = true;
+          this.notify({ exit: true });
+        }
+      });
+      s.on("error", () => s.destroy());
+      createInterface({ input: s }).on("line", (line) => {
+        try {
+          const m = JSON.parse(line);
+          if (m.status) this.state = m.status;
+          if (m.screen) this.screen = m.screen;
+          if (m.data) this.history = (this.history + m.data).slice(-2000000);
+          if (m.error) this.error = m.error;
+          if (m.exit) this.closed = true;
+          this.notify(m.status ? { status: this.publicInfo() } : m);
+        } catch {
+          s.destroy();
+        }
+      });
+      this.send({ auth: this.meta.secret });
+      for (let i = 0; i < 30 && !this.closed; i++) {
+        await sleep(100);
+        if (this.state.pid && !this.closed) return this;
+      }
+      s.destroy();
+      break;
+    }
+    throw Error(
+      failure || "终端启动或重连失败，请核对 CodeAgent 入口及工作目录",
+    );
+  }
+  send(m: any) {
+    if (this.closed || !this.socket?.writable) throw Error("终端已关闭");
+    this.socket.write(JSON.stringify(m) + "\n");
+  }
+  stop() {
+    if (!this.closed && this.socket?.writable) this.send({ op: "stop" });
+  }
+  async submit(text: string, signal: AbortSignal) {
+    const until = Date.now() + 30000;
+    while (Date.now() < until) {
+      signal.throwIfAborted();
+      if (this.closed) throw Error("终端提前退出");
+      if (this.state.ready) {
+        this.send({ op: "dispatch", text });
+        return;
+      }
+      await sleep(200);
+    }
+    throw Error("未识别到空白输入框，请核对登录或信任提示");
+  }
+}
+export function metadata(
+  role: Role,
+  issue: number,
+  title: string,
+  cwd: string,
+): Meta {
+  const id = uid();
+  return {
+    id,
+    title,
+    issue,
+    role,
+    cwd,
+    created: Date.now(),
+    secret: uid() + uid(),
+    pipe:
+      process.platform === "win32"
+        ? "\\\\.\\pipe\\ak-" + id
+        : String(20000 + (parseInt(id.slice(0, 4), 16) % 40000)),
+  };
+}
