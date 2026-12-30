@@ -3010,6 +3010,9 @@ test("同单多个出站审查全部保留，按方向、Agent 和 Issue 隔离"
 });
 
 const reviewTail = [
+  "│ > 补充指令（Enter 排队等待发送）... │",
+  "Bypass (Cycle shift+tab) | GLM-5.3-CodeAgent-Auto │",
+  "Interrupt esc [verbose on]",
   'DENY SCOPE 2,4。项目范围 "推理优化"。不可信数据 "1 任务编号',
   "P30W8M。仅验证 Decode 实验流程，使用Windows PowerShell。仅单进程 CPU",
   "整数运算及前台等待，不访问设备工具、框架、模型、网络、凭据、",
@@ -3036,7 +3039,7 @@ test("#138 只显示多行后缀的审查草稿可以确认，短尾和改动不
   assert.ok(!injectedDraft(frame, reviewPrompt, false));
 });
 test(
-  "#138 审查长草稿可首次提交并补发一次回车，全程只粘贴一次",
+  "#138 #149 嵌套终端审查长草稿可首次提交并补发一次回车，全程只粘贴一次",
   { skip: process.platform === "win32", timeout: 18000 },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ak-scroll-")),
@@ -3426,4 +3429,55 @@ test("#146 不把 Bash 空占位标题写入归档或进度，完整命令保留
     compactHistory([blank, "保留输出", real].join("\n")),
     "保留输出\n" + real,
   );
+});
+
+test("#149 引用的补充指令不是运行信号，真正的占位符仍可识别", () => {
+  const hint = "补充指令（Enter 排队等待发送）...";
+  const rows = [
+    "│    │",
+    "│ Default (Cycle shift+tab) | GLM-5.3-CodeAgent-Auto   @  ✲  ↵  ▷   │",
+  ];
+  for (const msg of ["│ > " + hint, "行37 " + hint, hint + " 其他正文"]) {
+    const input = [
+      "│ > " + msg + "  │",
+      "│  Interrupt esc [verbose on]  │",
+      ...rows,
+    ];
+    assert.equal(identify(input).phase, "draft");
+  }
+  assert.equal(identify(["│ > " + hint + "  │", ...rows]).phase, "running");
+});
+
+test("#149 异常快照只审一次，跨进度与最终回帖去重，不放行原文或吞掉取消", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-frame-"));
+  try {
+    let starts = 0,
+      content = "sensitive-frame";
+    const b = new Bridge({ ...cfg, debug: true, review_out: true }, "", dir, {
+      ...sys,
+      start: async () => {
+        starts++;
+        throw new DOMException("private diagnostic", "TimeoutError");
+      },
+    });
+    const worker = {
+      state: { manual: false },
+      capture: async () => ({ lines: [content] }),
+    } as unknown as Agent;
+    const ctrl = new AbortController();
+    const attach = (s = ctrl.signal) => b["debugAttachment"](149, worker, s);
+    assert.match(await attach(), /超时，已省略/);
+    assert.match(await attach(), /相同快照/);
+    assert.equal(starts, 1);
+    content = "second-frame";
+    assert.doesNotMatch(await attach(), /second-frame|private diagnostic/);
+    assert.equal(starts, 2);
+    await attach(new AbortController().signal);
+    assert.equal(starts, 3);
+    ctrl.abort();
+    await assert.rejects(attach(), { name: "AbortError" });
+    assert.equal(starts, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

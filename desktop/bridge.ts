@@ -824,6 +824,9 @@ export class Bridge {
       }
     }
   }
+  // A task shares one signal across progress and final delivery. Keep only
+  // digests, never a rejected screen or an approval from another task.
+  private failedFrames = new WeakMap<AbortSignal, Set<string>>();
   private async debugAttachment(
     n: number,
     worker: Agent | undefined,
@@ -845,12 +848,37 @@ export class Bridge {
     const clean = scrub(
       this.token ? visible.replaceAll(this.token, "[已脱敏]") : visible,
     );
-    const approved: string[] = [];
-    for (const part of pieces(clean)) {
+    const key = hash(clean);
+    const failed = this.failedFrames.get(signal) ?? new Set<string>();
+    if (failed.has(key))
+      return "\n\n_Debug · 相同快照此前未通过审查，已省略。_";
+    try {
+      // Optional attachment only. Never retry a failed frame or publish
+      // partial results. The message itself still uses review() above.
+      const approved: string[] = [];
+      for (const part of pieces(clean)) {
+        signal.throwIfAborted();
+        approved.push(await this.reviewOnce(n, "out", part, signal));
+      }
+      return frameMarkdown(frame, approved.join(""));
+    } catch (e) {
       signal.throwIfAborted();
-      approved.push(await this.review(n, "out", part, signal));
+      if (this.exit || e instanceof ManualStop || e instanceof Closed) throw e;
+      failed.add(key);
+      this.failedFrames.set(signal, failed);
+      const reason =
+        e instanceof Refused
+          ? "拒绝"
+          : e instanceof Error && e.name === "TimeoutError"
+            ? "超时"
+            : e instanceof ReviewSubmissionFailure
+              ? "提交失败"
+              : "执行异常";
+      this.sys.log(
+        "#" + n + " Debug 快照审查" + reason + "，已省略，不重试该画面",
+      );
+      return "\n\n_Debug · 快照审查" + reason + "，已省略。_";
     }
-    return frameMarkdown(frame, approved.join(""));
   }
   async execute(n: number, stamp: string) {
     const q = this.queue,

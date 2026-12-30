@@ -255,17 +255,19 @@ function inputRows(lines: string[], i: number) {
     rows.push(lines[j]);
   return rows;
 }
-export function editorText(lines: string[]) {
+export function editorText(lines: string[], review = false) {
   const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
   if (i < 0) return "";
   const rows = inputRows(lines, i);
-  const end = rows.findIndex((l) => /^\s*│[^│]*\(Cycle shift\+tab\)/.test(l));
+  const footer = (l: string) => /^\s*│[^│]*\(Cycle shift\+tab\)/.test(l);
+  // Review drafts can contain a second, quoted terminal including its footer.
+  const end = review ? rows.findLastIndex(footer) : rows.findIndex(footer);
   if (end < 0) return "";
   return [
     lines[i].replace(/^\s*│\s*>\s/, ""),
     ...rows.slice(0, end).map((l) => l.replace(/^\s*│/, "")),
   ]
-    .map((l) => l.split("│")[0].trim())
+    .map((l) => (review ? l.replace(/│\s*$/, "") : l.split("│")[0]).trim())
     .join("\n")
     .trim();
 }
@@ -288,7 +290,7 @@ export function returnedDraft(lines: string[], sent: string, pasteLabel = "") {
 }
 export function injectedDraft(lines: string[], sent: string, review = false) {
   if (!sent || identify(lines).phase !== "draft") return false;
-  const draft = editorText(lines);
+  const draft = editorText(lines, review);
   if (!draft) return false;
   const compact = draft.replace(/\s/g, ""),
     original = sent.replace(/\s/g, "");
@@ -354,22 +356,24 @@ export function identify(lines: string[]) {
   });
   if (/Navigate ↑\s*↓.*Select enter.*(?:Close|Back) esc/.test(text))
     return status("menu", "模型菜单");
+  // Only the actual editor placeholder counts. A pasted screen may contain
+  // another "│ >" and a complete copy of the running turn (#149).
+  const followUp =
+    i >= 0 &&
+    /^\s*│\s*>\s*补充指令（Enter 排队等待发送）(?:\.{3}|…)?\s*(?:│|$)/.test(
+      lines[i],
+    );
   // A queued model still owns an active turn. Never match the input hint
   // or a quoted screen inside the review payload.
   if (
-    i >= 0 &&
-    /补充指令/.test(lines[i]) &&
+    followUp &&
     lines.slice(Math.max(0, i - 8), i).some((l) => queueCount(l) !== undefined)
   )
     return status("running", "模型排队中");
   const running = (i < 0 ? lines : lines.slice(Math.max(0, i - 10), i)).find(
     (l) => /^\s*[⠀-⣿]?\s*Running(?:…|\.\.\.)/.test(l),
   );
-  if (
-    running ||
-    /补充指令（Enter 排队/.test(lines[i]) ||
-    /^\s*Interrupt esc/m.test(text)
-  )
+  if (running || followUp || /^\s*Interrupt esc/m.test(text))
     return status("running", "运行中", running?.match(/\([^)]+\)/)?.[0]);
   if (i < 0 || !footer) return status("unknown", "待确认");
   if (/^\s*│\s*>\s*\//.test(lines[i])) return status("command", "命令候选");

@@ -610,7 +610,10 @@ async function start() {
         const confirm = () => {
           if (stopping || finished || frozen) return;
           refresh();
-          if (info.phase === "running" || info.phase === "done") {
+          if (
+            attempts > 0 &&
+            (info.phase === "running" || info.phase === "done")
+          ) {
             pending = busy = false;
             change("审查指令已确认提交");
             return;
@@ -637,7 +640,7 @@ async function start() {
             ((first && info.phase === "idle") || (draft && now - since >= 300))
           ) {
             const lines = screen();
-            const visible = editorText(lines);
+            const visible = editorText(lines, true);
             if (
               first ||
               (injectedDraft(lines, submitted, true) &&
