@@ -398,6 +398,7 @@ function summary(p: Profile) {
     project: c.project,
     tag: c.tag,
     active: bridge?.active,
+    pendingIssue: bridge?.pendingIssue,
     watch: !!bridge?.listening,
     message: p.starting
       ? "检测中"
@@ -475,6 +476,7 @@ function setup() {
         const reviews = [...groups.values()].map(({ ids, ...group }) => ({
           ...group,
           count: ids.length,
+          created: agents.get(ids[0])!.meta.created,
         }));
         return {
           reviews,

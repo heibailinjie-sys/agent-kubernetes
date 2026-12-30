@@ -13,7 +13,14 @@ import { createServer, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { spawn } from "node-pty";
 import { command, agentEnv } from "./codeagent";
-import { injectedDraft, identify, Meta, toolHeader, Activity } from "./core";
+import {
+  editorText,
+  injectedDraft,
+  identify,
+  Meta,
+  toolHeader,
+  Activity,
+} from "./core";
 
 async function start() {
   let boot = "";
@@ -520,7 +527,8 @@ async function start() {
         // Never re-paste. Retry only while the same editor contents persist.
         const started = Date.now();
         let attempts = 0,
-          last = started;
+          last = started,
+          previousDraft = "";
         const confirm = () => {
           if (stopping || finished) return;
           refresh();
@@ -533,25 +541,40 @@ async function start() {
           // Once the paste leaves the editor, give the model the full
           // review budget even if the running spinner is delayed.
           if (now - started >= 12000 && (!attempts || info.phase === "draft")) {
-            send({ error: "审查指令未确认提交" });
+            const detail = !attempts
+              ? "未发送回车"
+              : "已发送 " + attempts + " 次回车，草稿仍在";
+            change("审查指令未确认提交 · " + detail + " · " + info.label);
+            send({ error: "审查指令未确认提交", reviewAttempts: attempts });
             return;
           }
+          // Only the dedicated, previously empty, read-only review PTY can
+          // submit once without matching the entire paste. Never press Enter
+          // on a dialog, menu, unknown screen or a running turn.
+          const draft = info.phase === "draft";
+          const first = attempts === 0;
           if (
             attempts < 3 &&
-            now - last >= (attempts ? 2000 : 450) &&
-            ((!attempts && info.phase === "idle") ||
-              (info.phase === "draft" &&
-                now - since >= 300 &&
-                injectedDraft(screen(), submitted, true)))
+            now - last >= (first ? 450 : 2000) &&
+            ((first && info.phase === "idle") || (draft && now - since >= 300))
           ) {
-            p.write("\r");
-            change(
-              attempts
-                ? "审查草稿仍在，仅补发 Enter"
-                : "审查已发送 Enter，等待确认",
-            );
-            attempts++;
-            last = now;
+            const lines = screen();
+            const visible = editorText(lines);
+            if (
+              first ||
+              (injectedDraft(lines, submitted, true) &&
+                (!previousDraft || previousDraft === visible))
+            ) {
+              previousDraft = draft ? visible : "";
+              p.write("\r");
+              change(
+                attempts
+                  ? "审查草稿仍在，仅补发 Enter"
+                  : "审查已发送 Enter，等待确认",
+              );
+              attempts++;
+              last = now;
+            }
           }
           setTimeout(confirm, 150);
         };

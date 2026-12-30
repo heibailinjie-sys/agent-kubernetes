@@ -40,6 +40,7 @@ export class InputReadyTimeout extends Error {}
 export class Agent {
   socket?: Socket;
   history = "";
+  reviewAttempts?: number;
   screen = "";
   private captures = new Map<string, (frame: Frame) => void>();
   async capture(signal: AbortSignal): Promise<Frame> {
@@ -164,7 +165,15 @@ export class Agent {
           if (m.status) this.state = m.status;
           if (m.screen) this.screen = m.screen;
           if (m.data) this.history = (this.history + m.data).slice(-2000000);
-          if (m.error) this.error = m.error;
+          if (m.error) {
+            this.error = m.error;
+            if (
+              Number.isInteger(m.reviewAttempts) &&
+              m.reviewAttempts >= 0 &&
+              m.reviewAttempts <= 3
+            )
+              this.reviewAttempts = m.reviewAttempts;
+          }
           if (m.exit) {
             this.closed = true;
             if (m.confirmed === true)

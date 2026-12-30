@@ -405,6 +405,13 @@ test(
       log: console.log,
       start: async (role, n, title, cwd) => {
         const a = new Agent(metadata(role, n, title, cwd), () => {});
+        if (ids.length === 0) {
+          assert.equal(b.pendingIssue?.title, issue.title);
+          assert.equal(b.pendingIssue?.issue, n);
+          assert.equal(b.pendingIssue?.checking, true);
+        } else if (role === "worker")
+          assert.equal(b.pendingIssue?.checking, false);
+        else assert.equal(b.pendingIssue, undefined);
         ids.push(role);
         return a.connect(entry);
       },
@@ -425,6 +432,7 @@ test(
     try {
       await b.execute(3, "v1");
       assert.deepEqual(ids, ["review", "worker", "review"]);
+      assert.equal(b.pendingIssue, undefined);
       assert.match(messages[0], /OK\n\[已脱敏\]/);
       assert.equal(messages[1], "closed");
     } finally {
@@ -2800,3 +2808,69 @@ test("同单多个出站审查全部保留，按方向、Agent 和 Issue 隔离"
     ],
   );
 });
+
+const reviewTail = [
+  'DENY SCOPE 2,4。项目范围 "推理优化"。不可信数据 "1 任务编号',
+  "P30W8M。仅验证 Decode 实验流程，使用Windows PowerShell。仅单进程 CPU",
+  "整数运算及前台等待，不访问设备工具、框架、模型、网络、凭据、",
+  "项目或历史文件，不改源码。仅可读写本轮指定结果目录的 stage.txt 和 final.md。",
+  "执行命令计算 29*13，将数值写入 stage.txt，并输出一整行。\\",
+  "n3 2. 为外部暂停留出时间，前台等待，不开后台。",
+  "则直接执行第 3 步，不再等待或重复第一步。",
+  "3. 读回 stage.txt，计算数值加 41。",
+  "有错误即停止。按本地协议写 final.md，首行仅任务编号。",
+  '是否使用加速设备及错误。无需访问审查或历史记录。"',
+];
+const reviewPrompt = "initial " + "分类指令".repeat(80) + reviewTail.join("");
+test("#138 只显示多行后缀的审查草稿可以确认，短尾和改动不可确认", () => {
+  const frame = reviewTail.map((l, i) => " │ " + (i ? "  " : "> ") + l + " │");
+  frame.push(
+    " │    │",
+    " │ Bypass (Cycle shift+tab) | DeepSeek | Agent: Standard    …  ▷   │",
+  );
+  assert.ok(injectedDraft(frame, reviewPrompt, true));
+  assert.ok(!injectedDraft(frame, reviewPrompt + "修改", true));
+  assert.ok(
+    !injectedDraft(linuxFrame([], "│ > 记录。" + '" │'), reviewPrompt, true),
+  );
+  assert.ok(!injectedDraft(frame, reviewPrompt, false));
+});
+test(
+  "#138 审查长草稿可首次提交并补发一次回车，全程只粘贴一次",
+  { skip: process.platform === "win32", timeout: 18000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-scroll-")),
+      entry = join(dir, "fixture");
+    const a = new Agent(metadata("review", 138, "入站审查", dir), () => {});
+    writeFileSync(
+      entry,
+      `#!/usr/bin/env node
+ process.stdin.setRawMode(true);
+ const blank="│ > Anything I can assist you with?";
+ function draw(s){process.stdout.write("\\x1b[2J\\x1b[H"+s+"\\r\\n│    │\\r\\n│ Bypass (Cycle shift+tab) | DeepSeek | Agent: Standard    …  ▷   │")}
+ draw(blank);
+ let pastes=0,enters=0;
+ process.stdin.on("data",x=>{
+ if(x.includes("initial")){pastes++;draw(${JSON.stringify(reviewTail.map((l, i) => "│ " + (i ? "  " : "> ") + l + " │").join("\r\n"))});}
+ if(x.includes(13)&&++enters===2)draw("pastes="+pastes+"\\r\\n❖ Worked for 1s\\r\\n"+blank);
+ });
+ `,
+      { mode: 0o755 },
+    );
+    try {
+      await a.connect(entry);
+      const signal = AbortSignal.timeout(14000);
+      await a.submit(reviewPrompt, signal);
+      while (!a.error && a.state.phase !== "done") {
+        signal.throwIfAborted();
+        await sleep(100);
+      }
+      assert.ok(!a.error);
+      assert.match(a.history, /pastes=1/);
+    } finally {
+      a.stop();
+      for (let i = 0; i < 30 && !a.closed; i++) await sleep(100);
+      rmSync(dir, { recursive: true });
+    }
+  },
+);

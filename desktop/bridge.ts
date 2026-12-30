@@ -68,6 +68,7 @@ type Check = {
 };
 class RemoteError extends Error {}
 class ReviewFailure extends Error {}
+class ReviewSubmissionFailure extends Error {}
 // Never log raw request errors: they may include the Authorization header.
 export function networkFailure(err: unknown) {
   const e = err as Error | undefined;
@@ -293,6 +294,13 @@ export class Bridge {
   }
   listening = false;
   active = 0;
+  // Keep the Issue visible between review retries and while starting its worker.
+  pendingIssue?: {
+    issue: number;
+    title: string;
+    created: number;
+    checking: boolean;
+  };
   message = "尚未连接";
   nextTime = 0;
   stopping = false;
@@ -656,7 +664,7 @@ export class Bridge {
           );
         }
         const reason =
-          e instanceof Error && e.message === "审查指令未确认提交"
+          e instanceof ReviewSubmissionFailure
             ? e.message
             : e instanceof InputReadyTimeout
               ? "输入框未就绪"
@@ -756,7 +764,15 @@ export class Bridge {
       for (;;) {
         await sleep(200);
         timer.throwIfAborted();
-        if (a.error === "审查指令未确认提交") throw Error(a.error);
+        if (a.error === "审查指令未确认提交")
+          throw new ReviewSubmissionFailure(
+            a.error +
+              (a.reviewAttempts === undefined
+                ? ""
+                : a.reviewAttempts === 0
+                  ? "（未发送回车）"
+                  : "（已发送 " + a.reviewAttempts + " 次回车，草稿仍在）"),
+          );
         if (a.closed || a.error || a.state.phase === "interrupted")
           throw Error("独立审查未完成");
         if (a.state.phase === "done")
@@ -951,9 +967,18 @@ export class Bridge {
         }
       }, c.poll * 1000);
       if (!cp.phase) {
-        if (c.review_in) log("入站审查");
+        if (c.review_in) {
+          this.pendingIssue = {
+            issue: n,
+            title,
+            created: Date.now(),
+            checking: true,
+          };
+          log("入站审查");
+        }
         try {
           await this.review(n, "in", prompt, signal);
+          if (this.pendingIssue) this.pendingIssue.checking = false;
         } catch (e) {
           signal.throwIfAborted();
           if (e instanceof Refused) {
@@ -971,6 +996,7 @@ export class Bridge {
             log("入站拒绝 · " + e.message);
           } else failed("入站", e);
         }
+        if (cp.refused || cp.blocked) this.pendingIssue = undefined;
         if (!cp.refused && !cp.blocked) {
           await verify();
           const folder = await createFolder();
@@ -996,6 +1022,7 @@ export class Bridge {
               ],
             });
           }
+          this.pendingIssue = undefined;
           if (worker) {
             await verify();
             const prior = await readControls();
@@ -1459,7 +1486,10 @@ export class Bridge {
         log("已停止 · " + String(e));
       }
     } finally {
-      if (this.current === task) this.current = undefined;
+      if (this.current === task) {
+        this.current = undefined;
+        this.pendingIssue = undefined;
+      }
       if (guard) clearInterval(guard);
       controller.abort();
       worker?.stop();

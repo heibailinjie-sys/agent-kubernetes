@@ -255,24 +255,40 @@ function inputRows(lines: string[], i: number) {
     rows.push(lines[j]);
   return rows;
 }
-export function injectedDraft(lines: string[], sent: string, review = false) {
+export function editorText(lines: string[]) {
   const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
-  if (i < 0 || !sent || identify(lines).phase !== "draft") return false;
+  if (i < 0) return "";
   const rows = inputRows(lines, i);
   const end = rows.findIndex((l) => /^\s*│[^│]*\(Cycle shift\+tab\)/.test(l));
-  if (end < 0) return false;
-  const draft = [
+  if (end < 0) return "";
+  return [
     lines[i].replace(/^\s*│\s*>\s/, ""),
     ...rows.slice(0, end).map((l) => l.replace(/^\s*│/, "")),
   ]
     .map((l) => l.split("│")[0].trim())
-    .join("");
+    .join("\n")
+    .trim();
+}
+export function injectedDraft(lines: string[], sent: string, review = false) {
+  if (!sent || identify(lines).phase !== "draft") return false;
+  const draft = editorText(lines);
+  if (!draft) return false;
   const compact = draft.replace(/\s/g, ""),
     original = sent.replace(/\s/g, "");
-  if (review)
-    return /^\[Pasted text #\d+\]$/.test(draft) || compact === original;
+  if (review) {
+    // A long classifier prompt scrolls inside CodeAgent's editor (#138).
+    // A short generic ending alone isn't evidence for retrying Enter.
+    return (
+      /^\[Pasted text #\d+\]$/.test(draft) ||
+      compact === original ||
+      (compact.length >= 80 &&
+        draft.includes("\n") &&
+        original.endsWith(compact))
+    );
+  }
   // Long prompts scroll inside the editor. Require the unique result folder
   // as well as the entire visible suffix when the beginning has scrolled off.
+  const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
   for (let j = i - 1; j >= 0; j--) {
     if (/^\s*(?:┃|❖ Worked for)/.test(lines[j])) break;
     if (/^\s*⊘ Interrupted after/.test(lines[j]))

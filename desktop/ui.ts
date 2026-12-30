@@ -249,7 +249,8 @@ function home() {
   el("rows").onclick = (e) => {
     const b = (e.target as Element).closest("button");
     if (b?.dataset.op === "openReviews")
-      return void req("openReviews", b.dataset.profile);
+      return void req("openReviews", b.dataset.group);
+    if (b?.dataset.pending) return toast(b.dataset.pending);
     if (b?.dataset.id)
       req(b.dataset.past ? "readHistory" : "open", b.dataset.id);
   };
@@ -269,15 +270,12 @@ function home() {
     start.disabled = !d.profiles.some(
       (p: any) => !p.watch && !p.starting && !p.missing.length,
     );
-    const reviewButtons = (profile: string, issue?: number) =>
+    const reviewButtons = (profile: string, issue: number) =>
       (d.reviews ?? [])
-        .filter(
-          (r: any) =>
-            r.profile === profile && (issue === undefined || issue === r.issue),
-        )
+        .filter((r: any) => r.profile === profile && issue === r.issue)
         .map(
           (r: any) =>
-            `<button class="review-link" data-op="openReviews" data-profile="${esc(r.key)}" title="打开该组全部审查终端（调试）">${issue === undefined ? "#" + Number(r.issue) + " " : ""}${esc(r.label)}${r.count > 1 ? " ×" + r.count : ""}</button>`,
+            `<button class="review-link" data-op="openReviews" data-group="${esc(r.key)}" title="打开该组全部审查终端（调试）">${esc(r.label)}${r.count > 1 ? " ×" + r.count : ""}</button>`,
         )
         .join("");
     const targets = d.profiles
@@ -294,7 +292,7 @@ function home() {
         <small class="cut" title="${esc(details)}">${esc(details)}</small>
         ${missing ? `<small class="warn">监听还缺少 ${esc(p.missing.join("、"))}</small>` : ""}</div>
         <div class="target-state"><span class="pill ${state}">${esc(p.message)}</span>
-        <small>${p.onlineIssue ? "在线单 #" + p.onlineIssue : ""}${p.active ? " · 执行 #" + p.active : ""}</small>${reviewButtons(p.id)}</div>
+        <small>${p.onlineIssue ? "在线单 #" + p.onlineIssue : ""}${p.active ? " · 任务 #" + p.active : ""}</small></div>
         <div class="row actions"><button class="bare" data-profile="${id}" data-op="configure" aria-label="设置 ${esc(p.tag)}" title="设置">${icon("gear")}</button>
         <button class="bare" data-profile="${id}" data-op="new" title="${p.project ? "新建会话" : "请先在设置中配置项目目录"}" aria-label="新建会话 ${esc(p.tag)}" ${p.project ? "" : "disabled"}>${icon("terminal", 18)}</button>
         <button class="${!p.watch && !missing && !p.starting ? "primary" : ""}" data-profile="${id}" data-op="listen" ${missing || p.starting ? "disabled" : ""}>${p.watch ? "暂停接单" : "开始监听"}</button></div></section>`;
@@ -310,13 +308,60 @@ function home() {
     const query = (el("historySearch") as HTMLInputElement).value
       .trim()
       .toLowerCase();
-    const active = d.agents
-      .slice()
-      .sort(
-        (a: any, b: any) =>
-          Number(b.phase === "running") - Number(a.phase === "running") ||
-          b.created - a.created,
-      );
+    // Keep one row per Issue during retries and when reviewing a saved
+    // result after restart. A live worker always takes precedence.
+    const active = d.agents.slice();
+    for (const p of d.profiles) {
+      const pending = p.pendingIssue;
+      const checks = (d.reviews ?? []).filter((r: any) => r.profile === p.id);
+      for (const check of pending ? [pending, ...checks] : checks) {
+        if (
+          active.some(
+            (a: any) =>
+              a.role === "worker" &&
+              a.profile === p.id &&
+              a.issue === check.issue,
+          )
+        )
+          continue;
+        const starting = check === pending && !check.checking;
+        const outbound = check.label === "出站审查中";
+        active.push({
+          issue: check.issue,
+          created: check.created,
+          placeholder: true,
+          profile: p.id,
+          role: "worker",
+          repo: p.repo,
+          cwd: p.project,
+          title: `#${check.issue} · ${check.title || p.tag}`,
+          phase: "pending",
+          label: starting ? "启动中" : check.label || "入站审查中",
+          subtitle: starting
+            ? "正在启动执行会话"
+            : outbound
+              ? "等待回帖"
+              : "待审查",
+          hint: starting
+            ? "执行会话正在启动，请稍候。"
+            : outbound
+              ? "出站审查中，当前没有可进入的执行会话。"
+              : "待审查，入站审查通过后可进入执行会话。",
+        });
+      }
+    }
+    const inProgress = (a: any) =>
+      a.placeholder ||
+      a.phase === "running" ||
+      (a.role === "worker" &&
+        d.reviews?.some(
+          (r: any) => r.profile === a.profile && r.issue === a.issue,
+        ));
+    active.sort(
+      (a: any, b: any) =>
+        Number(!!inProgress(b)) - Number(!!inProgress(a)) ||
+        b.created - a.created,
+    );
     const past = records
       .filter((h) => !active.some((a: any) => a.id === h.id))
       .map((h) => ({ ...h, closed: true }));
@@ -326,7 +371,7 @@ function home() {
       filter === "history"
         ? past
         : filter === "running"
-          ? active.filter((a: any) => a.phase === "running")
+          ? active.filter(inProgress)
           : [...active, ...past]
     ).filter((a: any) =>
       [a.title, a.cwd, a.repo, a.session]
@@ -354,7 +399,23 @@ function home() {
           ]
             .map((x) => ("0" + x).slice(-2))
             .join(":");
-          return `<div class="item ${a.phase === "running" ? "busy" : ""}"><button data-past="${a.closed ? "yes" : ""}" data-id="${esc(a.id)}" class="row slim session-link"><span class="sq">${icon("terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>${a.closed ? esc(new Date(a.created).toLocaleString()) + " · 历史会话" : "PID " + a.pid + " · " + (a.manual ? "人工控制" : "程序控制")}</small></span></button><span>${roleName(a.role)}</span><span>${badge(a)}${!a.closed && a.role === "worker" ? reviewButtons(a.profile, a.issue) : ""}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${icon("arrow")}</div>`;
+          const reviews =
+            !a.closed && a.role === "worker"
+              ? reviewButtons(a.profile, a.issue)
+              : "";
+          const action = a.placeholder
+            ? `data-pending="${esc(a.hint)}"`
+            : `data-past="${a.closed ? "yes" : ""}" data-id="${esc(a.id)}"`;
+          const subtitle = a.placeholder
+            ? a.subtitle
+            : a.closed
+              ? new Date(a.created).toLocaleString() + " · 历史会话"
+              : "PID " + a.pid + " · " + (a.manual ? "人工控制" : "程序控制");
+          return `<div class="item ${a.phase === "running" ? "busy" : ""}">
+            <button ${action} class="row slim session-link"><span class="sq">${icon("terminal")}</span>
+            <span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>${esc(subtitle)}</small></span></button>
+            <span>${roleName(a.role)}</span><span>${a.placeholder && reviews ? "" : badge(a)}${reviews}</span>
+            <span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${a.placeholder ? "" : icon("arrow")}</div>`;
         })
         .join("") ||
       `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "history" ? "暂无匹配的历史会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
