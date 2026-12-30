@@ -60,6 +60,9 @@ async function start() {
         rows: 42,
         useConpty: true,
       });
+  // Use the actual path reported by this PTY, never a shared parent.
+  const workspace =
+    linuxReview && "reviewDirectory" in p ? p.reviewDirectory : meta.cwd;
   let journal: Transcript | undefined,
     archiveError = false,
     session: string | undefined;
@@ -97,7 +100,7 @@ async function start() {
     held = false;
   const review = meta.role === "review";
   let checkingStartup =
-    !review || (!!meta.remote && privateReviewPath(meta.cwd));
+    !review || (!!meta.remote && !!workspace && privateReviewPath(meta.cwd));
   let workspacePending = !!meta.remote,
     reportedReply = false,
     workspaceSeen = false;
@@ -148,12 +151,12 @@ async function start() {
     ) {
       workspaceSeen = true;
       change(
-        workspaceTrustPrompt(lines, meta.cwd)
+        workspaceTrustPrompt(lines, workspace ?? "")
           ? "启动检查 · 已核对工作区提示"
           : "启动检查 · 工作区路径、风险提示或选项不匹配，等待完整画面",
       );
     }
-    if (workspacePending && workspaceTrustPrompt(lines, meta.cwd)) {
+    if (workspacePending && workspaceTrustPrompt(lines, workspace ?? "")) {
       workspacePending = false;
       p.write("\r");
       change(

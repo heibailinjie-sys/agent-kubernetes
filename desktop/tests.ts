@@ -2035,6 +2035,76 @@ exec cat
           await sleep(100);
       }
       assert.ok(!existsSync(privateDir));
+      // #144: simulate a container with /tmp missing, then both shared
+      // paths unusable. Run the real shell and trust only its selected cwd.
+      for (const base of ["/var/tmp", dir, ""]) {
+        const seed = "/tmp/ak-review-" + uid();
+        const fallback = new Agent(
+          metadata("review", 144, "review", seed),
+          () => {},
+        );
+        writeFileSync(
+          join(dir, "env"),
+          [
+            'export PATH="$FIXTURE:$PATH" HOME="$FIXTURE"',
+            "test(){",
+            ' if [[ "$1" == -d && "$2" == /tmp ]]; then return 1; fi',
+            !base
+              ? ' if [[ "$1" == -d && "$2" == "$HOME" ]]; then return 1; fi'
+              : "",
+            ' builtin test "$@"',
+            "}",
+            // Accessible but read-only /var/tmp must also fall through.
+            base === "/var/tmp"
+              ? ""
+              : 'mkdir(){ if [[ "${!#}" == /var/tmp/* ]]; then return 1; fi; command mkdir "$@"; }',
+            "",
+          ].join("\n"),
+        );
+        try {
+          if (!base) {
+            await assert.rejects(
+              fallback.connect("codeagent", r),
+              /审查目录创建失败.*用户主目录/,
+            );
+            continue;
+          }
+          const actual = join(
+            require("node:fs").realpathSync(base),
+            seed.slice(5),
+          );
+          writeFileSync(
+            join(dir, "codeagent"),
+            `#!/bin/bash
+[[ "$PWD" == "$TMPDIR" ]] || exit 20
+cat <<'NOTICE'
+${compactTrust(actual).join("\r\n")}
+NOTICE
+IFS= read -r -n 1 key
+[[ "$key" == $'\\r' ]] || exit 21
+echo fallback-ready
+exec cat
+`,
+          );
+          try {
+            await fallback.connect("codeagent", r);
+            for (
+              let j = 0;
+              j < 50 && !fallback.history.includes("fallback-ready");
+              j++
+            )
+              await sleep(100);
+            assert.match(fallback.history, /fallback-ready/);
+            assert.equal(statSync(actual).mode & 0o777, 0o700);
+          } finally {
+            fallback.stop();
+            assert.ok(await fallback.waitForExit(10000));
+          }
+          assert.ok(!existsSync(actual));
+        } finally {
+          writeFileSync(join(dir, "env"), 'export PATH="$FIXTURE:$PATH"\n');
+        }
+      }
       // #139: crash, the next failed Docker launch, then a clean review.
       const notices: string[] = [];
       const reviewAgent = () =>
@@ -3114,4 +3184,93 @@ test("#143 标题滚出视口、行号变化后仍合并流式输出，保留同
   } finally {
     t.dispose();
   }
+});
+
+test("#145 工具和模型排队动画仅保留状态变化，连续同屏调用不丢失", async () => {
+  const t = new Terminal({ allowProposedApi: true, cols: 150, rows: 10 });
+  const rows: string[] = [];
+  const r = new ScreenRecorder(t, { rows: (l) => rows.push(...l) }, (fn) =>
+    fn(),
+  );
+  const a = new Activity();
+  const header = (i: number, delay = "--") =>
+    "    " +
+    (i % 2 ? "▾ ✧" : "▸ ✦") +
+    " Bash (powershell.exe -NoProfile -NonInteractive -Command 'Sta…)             " +
+    delay +
+    "  [" +
+    (i % 2 ? "Collapse" : "Expand") +
+    " Ctrl+O]";
+  const spin = Array.from("⠼⠴⠧⠇⠏⠙⠹");
+  const queue = (i: number, count = 1) =>
+    " " +
+    spin[i % spin.length] +
+    " 排队中：您所有已打开窗口中共有" +
+    count +
+    "个消息正在排队，请稍候… (1m " +
+    (21 + i) +
+    "s · ↑ 50.1k ↓ 823)";
+  const draw = async (lines: string[]) => {
+    await new Promise<void>((resolve) =>
+      t.write("\x1b[H\x1b[2J" + lines.join("\r\n"), resolve),
+    );
+    r.capture();
+    a.capture(lines, true);
+  };
+  try {
+    for (let i = 0; i < 30; i++) await draw([header(i), queue(i)]);
+    assert.equal(a.actions.length, 1);
+    await draw([header(0, "3.7s"), queue(31, 2)]);
+    assert.equal(a.actions.length, 1);
+    assert.equal(a.actions[0].detail, "Bash · 3.7s");
+    assert.equal(toolHeader(header(0, "1m 33s"))?.detail, "Bash · 1m 33s");
+    const state = new Agent(metadata("worker", 145, "demo", "."), () => {})
+      .state;
+    state.actions = a.actions;
+    const report = progressReport("60 秒", state, 0, true);
+    assert.equal(report.match(/Bash/g)?.length, 1);
+    assert.doesNotMatch(report, /powershell|NoProfile|Ctrl\+O/);
+    assert.doesNotMatch(progressReport("120 秒", state, 1, true), /Bash/);
+    await draw([header(1, "3.7s"), header(2)]);
+    r.finish();
+    assert.equal(a.actions.length, 2);
+    assert.equal(rows.filter((l) => l.includes("Bash")).length, 2);
+    assert.deepEqual(
+      rows.filter((l) => l.includes("排队中")),
+      ["排队中 · 1 个消息", "排队中 · 2 个消息"],
+    );
+    const old = compactHistory(
+      [
+        ...Array.from({ length: 20 }, (_, i) => header(i)),
+        header(1, "3.7s"),
+        ...Array.from({ length: 10 }, (_, i) => queue(i)),
+        queue(11, 2),
+        "stdout",
+        header(2),
+      ].join("\n"),
+    );
+    assert.equal(old.match(/Bash/g)?.length, 2);
+    assert.equal(old.match(/排队中/g)?.length, 2);
+    assert.doesNotMatch(old, /⠴|Ctrl\+O|50\.1k/);
+  } finally {
+    t.dispose();
+  }
+});
+
+test("进度重绘途中缺行不会重发工具，脱敏摘要相同的不同命令独立计数", () => {
+  const a = new Activity();
+  const first =
+    "▾ ✧ Bash (powershell.exe -Command demo-a)   --  [Collapse Ctrl+O]";
+  const second = first.replace("demo-a", "demo-b");
+  const middle = "▸ Read result.txt";
+  a.capture([first, middle, second], false);
+  a.capture([first, second], false);
+  a.capture([first, middle, second], false);
+  assert.equal(a.actions.length, 3);
+  assert.equal(a.actions[0].detail, a.actions[2].detail);
+  assert.ok(!JSON.stringify(a.actions).includes("demo-"));
+  const b = new Activity();
+  b.capture([first], false);
+  b.capture([second], false);
+  assert.equal(b.actions.length, 2);
 });

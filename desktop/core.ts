@@ -301,6 +301,12 @@ export function injectedDraft(lines: string[], sent: string, review = false) {
   }
   return false;
 }
+// Match the CLI status line only, not the input hint or quoted data.
+export function queueCount(line: string) {
+  return line.match(
+    /^\s*[⠀-⣿]?\s*排队中[：:]\s*您所有已打开窗口中共有\s*(\d+)\s*个消息正在排队/,
+  )?.[1];
+}
 export function identify(lines: string[]) {
   const text = lines.join("\n"),
     pick = (re: RegExp) => text.match(re)?.[1]?.trim() || "";
@@ -336,13 +342,7 @@ export function identify(lines: string[]) {
   if (
     i >= 0 &&
     /补充指令/.test(lines[i]) &&
-    lines
-      .slice(Math.max(0, i - 8), i)
-      .some((l) =>
-        /^\s*[⠀-⣿]?\s*排队中[：:]\s*您所有已打开窗口中共有\s*\d+\s*个消息正在排队/.test(
-          l,
-        ),
-      )
+    lines.slice(Math.max(0, i - 8), i).some((l) => queueCount(l) !== undefined)
   )
     return status("running", "模型排队中");
   const running = (i < 0 ? lines : lines.slice(Math.max(0, i - 10), i)).find(
@@ -535,10 +535,19 @@ function shellSummary(args: string) {
   }
   return parts.join(" ");
 }
+const toolRow =
+  /^\s*[▸▾✦✧→●][▸▾✦✧→●\s]*(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/;
+const toolTail =
+  /\s+(?:(?:--|(?:\d+(?:\.\d+)?(?:ms|m|s)\s*)+)\s*)?(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i;
+// Keep the actual command for local matching only. A public summary can be
+// identical for distinct invocations (e.g. two different PowerShell commands).
+export function stableTool(line: string) {
+  const match = line.match(toolRow);
+  if (!match) return;
+  return "   ▸ ✦ " + match[1] + match[2].replace(toolTail, "").trimEnd();
+}
 export function toolHeader(line: string) {
-  const match = line.match(
-    /^\s*[▸▾✦✧→●][▸▾✦✧→●\s]*(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/,
-  );
+  const match = line.match(toolRow);
   if (!match) return;
   const [, name, tail] = match;
   const args = tail.replace(/^[\s(:："'\x60]+/, "");
@@ -554,7 +563,7 @@ export function toolHeader(line: string) {
     target = shellSummary(args);
   }
   const duration = tail.match(
-    /\s(\d{1,5}(?:\.\d{1,3})?m?s)\s+\[(?:Expand|Collapse)/,
+    /\s((?:\d{1,4}m\s+)?\d{1,5}(?:\.\d{1,3})?m?s)\s+\[(?:Expand|Collapse)/,
   )?.[1];
   return {
     name,
@@ -653,7 +662,7 @@ export class Activity {
       const tool = toolHeader(line);
       if (tool)
         events.push({
-          key: "A:" + tool.detail.replace(/ · [\d.]+m?s$/, ""),
+          key: "A:" + hash(stableTool(line)!),
           detail: tool.detail,
         });
     }
@@ -661,30 +670,23 @@ export class Activity {
     // same frame remain distinct, and streaming the same block updates in place.
     if (events.length) {
       const prev = this.visible;
-      // A partial paint may temporarily hide the last few events before
-      // restoring them. Keep the known suffix until a new event appears.
-      const partial =
-        events.length < prev.length &&
-        events.every((e, i) => e.key === prev[i].key);
-      let overlap = partial ? 0 : Math.min(prev.length, events.length);
-      while (
-        overlap &&
-        !prev.slice(-overlap).every(({ key }, i) => {
-          const next = events[i].key;
-          return (
-            key === next ||
+      // Rows can disappear in the middle of a partial paint (e.g. while
+      // expanding a tool). Reuse each previous row at most once, in order.
+      // After the first new event the remaining suffix is new work.
+      let cursor = 0;
+      const matches = events.map(({ key }) => {
+        while (cursor < prev.length) {
+          const prior = prev[cursor++];
+          if (
+            prior.key === key ||
             (key.startsWith("T:") &&
-              (key.startsWith(next) || next.startsWith(key)))
-          );
-        })
-      )
-        overlap--;
-      this.visible = events.map((event, i) => {
-        const matched = partial
-          ? prev[i]
-          : i < overlap
-            ? prev[prev.length - overlap + i]
-            : undefined;
+              (prior.key.startsWith(key) || key.startsWith(prior.key)))
+          )
+            return prior;
+        }
+      });
+      const current = events.map((event, i) => {
+        const matched = matches[i];
         const seq = matched?.seq ?? ++this.seq;
         const old = matched && this.actions.find((a) => a.seq === seq);
         if (!matched)
@@ -696,7 +698,9 @@ export class Activity {
           });
         else if (
           old &&
-          (event.expanded || event.detail.length > old.detail.length)
+          (event.expanded ||
+            event.detail.length > old.detail.length ||
+            (!event.thought && / · (?:\d+m\s+)?[\d.]+m?s$/.test(event.detail)))
         )
           old.detail = event.detail;
         if (
@@ -710,7 +714,7 @@ export class Activity {
         }
         return { key: event.key, seq };
       });
-      if (partial) this.visible.push(...prev.slice(events.length));
+      if (matches.some((m) => !m)) this.visible = current;
       this.actions = this.actions.slice(-100);
     }
     if (!allowThought) return false;

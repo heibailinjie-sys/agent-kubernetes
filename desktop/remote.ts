@@ -359,6 +359,16 @@ export function processScript(pid: number, start: string, stop: boolean) {
 // may merge stderr into stdout; neither stream is safe to put in activity logs.
 export function terminalFailure(output: string, code?: number, review = false) {
   const suffix = Number.isInteger(code) ? "（退出码 " + code + "）" : "";
+  if (review && /ak-review-no-directory/.test(output))
+    return Error(
+      "审查目录创建失败" +
+        suffix +
+        "，/tmp、/var/tmp 和用户主目录均无法创建或进入私有目录，请检查挂载、权限及剩余空间。",
+    );
+  if (review && /ak-review-collision/.test(output))
+    return Error(
+      "审查目录创建失败" + suffix + "，随机目录名已存在，拒绝复用。",
+    );
   if (review && /ak-review-tmp-unavailable/.test(output))
     return Error(
       "审查临时目录 /tmp 不存在或不可进入" +
@@ -383,7 +393,7 @@ export function terminalFailure(output: string, code?: number, review = false) {
     );
   if (/mkdir:.*ak-review-/i.test(output))
     return Error(
-      "审查目录创建失败" + suffix + "，请检查容器 /tmp 权限、空间及 inode。",
+      "审查目录创建失败" + suffix + "，请检查容器临时目录权限、空间及 inode。",
     );
   if (/no space left on device|disk quota exceeded/i.test(output))
     return Error("容器空间或配额不足" + suffix + "，请检查磁盘及 inode。");
@@ -417,6 +427,31 @@ export function panicSignature(output: string) {
   );
 }
 
+// Try the actual mkdir and cd in the launch shell. A separate access probe
+// can succeed on a read-only mount or race another session.
+function selectReviewDirectory(seed: string) {
+  const name = posix.basename(seed);
+  return [
+    "umask 077",
+    "ak_dir=''",
+    'for ak_base in /tmp /var/tmp "${HOME:-}"; do',
+    '  [[ "$ak_base" == /* && "$ak_base" != / && ! "$ak_base" =~ [[:cntrl:]] ]] || continue',
+    '  test -d "$ak_base" && test -x "$ak_base" || continue',
+    '  ak_path="$ak_base"/' + name,
+    '  if [[ -e "$ak_path" || -L "$ak_path" ]]; then echo ak-review-collision >&2; exit 2; fi',
+    '  mkdir -m 700 -- "$ak_path" 2>/dev/null || continue',
+    '  if [[ ! -L "$ak_path" && -O "$ak_path" ]] && cd -P -- "$ak_path" 2>/dev/null; then',
+    '    ak_dir="$PWD"',
+    '    export TMPDIR="$ak_dir"',
+    "    break",
+    "  fi",
+    '  rmdir -- "$ak_path" 2>/dev/null || true',
+    "done",
+    'if [[ -z "$ak_dir" ]]; then echo ak-review-no-directory >&2; exit 2; fi',
+    "",
+  ].join("\n");
+}
+
 export async function remoteTerminal(
   r: Remote,
   cwd: string,
@@ -435,18 +470,13 @@ export async function remoteTerminal(
   const script =
     "type -P codeagent >/dev/null || { echo 'codeagent: command not found' >&2; exit 127; }; " +
     (review
-      ? "umask 077; if ! test -d /tmp || ! test -x /tmp; then echo ak-review-tmp-unavailable >&2; exit 2; fi; mkdir -m 700 -- " +
-        quote(cwd) +
-        " || exit 2; "
-      : "") +
-    "cd -- " +
-    quote(cwd) +
-    (review
-      ? " || { echo ak-review-cd-failed >&2; exit 2; }; "
-      : " || exit 2; ") +
+      ? selectReviewDirectory(cwd)
+      : "cd -- " + quote(cwd) + " || exit 2; ") +
     "s=$(cat /proc/$$/stat) || { echo ak-proc-unavailable >&2; exit 2; }; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); [[ $tick =~ ^[0-9]+$ ]] || { echo ak-proc-unavailable >&2; exit 2; }; printf '\\n" +
     marker +
-    '%s:%s\\n\' "$$" "$tick"; exec ' +
+    (review
+      ? '%s:%s:%s\\n\' "$$" "$tick" "$ak_dir"; exec '
+      : '%s:%s\\n\' "$$" "$tick"; exec ') +
     ["codeagent", ...args].join(" ");
   let pid = 0,
     start = "",
@@ -609,10 +639,33 @@ export async function remoteTerminal(
               return;
             }
             initial += s;
-            const m = new RegExp(marker + "(\\d+):(\\d+)\\r*\\n").exec(initial);
+            const m = new RegExp(
+              marker +
+                "(\\d+):(\\d+)" +
+                (review ? ":([^\\r\\n]+)" : "") +
+                "\\r*\\n",
+            ).exec(initial);
             if (!m) {
               if (initial.length > 65536) ended("启动输出超过 64 KiB");
               return;
+            }
+            if (review) {
+              const actual = m[3];
+              if (
+                !posix.isAbsolute(actual) ||
+                posix.normalize(actual) !== actual ||
+                /[\x00-\x1f\x7f]/.test(actual) ||
+                posix.basename(actual) !== posix.basename(cwd)
+              )
+                return ended("审查目录标记无效");
+              cwd = actual;
+              const parent = posix.dirname(actual);
+              diagnostic(
+                "已创建私有审查目录 · " +
+                  (parent === "/tmp" || parent === "/var/tmp"
+                    ? parent
+                    : "用户主目录或挂载路径"),
+              );
             }
             pid = Number(m[1]);
             start = m[2];
@@ -633,6 +686,7 @@ export async function remoteTerminal(
     throw e;
   }
   return {
+    reviewDirectory: review ? cwd : undefined,
     pid,
     write: (s: string) => {
       if (!closed && !stopping && ch.writable) ch.write(s);

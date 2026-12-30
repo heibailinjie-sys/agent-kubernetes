@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { Terminal } from "@xterm/headless";
-import { Meta, scrub, stableHeading } from "./core";
+import { Meta, scrub, stableHeading, stableTool, queueCount } from "./core";
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export function sessionFromScreen(lines: string[], allowBanner = true) {
   // The Overview sidebar wraps UUIDs. Never concatenate the conversation column.
@@ -95,7 +95,7 @@ export class Transcript {
       repo,
     } = m;
     this.info = {
-      format: 2,
+      format: 3,
       id,
       profile,
       role,
@@ -198,9 +198,39 @@ function conversationRows(rows: string[]) {
   return result;
 }
 const activityHeading = /^\s*(?:▸\s*)?[▸▾]\s*(?:Thought|思考)[:：]/i;
+function stableAnimation(row: string) {
+  const count = queueCount(row);
+  if (count !== undefined) return "排队中 · " + count + " 个消息";
+  return stableTool(row);
+}
+// Older TXT pages do not have frame boundaries. Merge only adjacent
+// animation variants, never identical static calls or unrelated output.
+export function compactAnimations(text: string) {
+  const out: string[] = [];
+  let previous: string | undefined,
+    priorRaw = "";
+  for (const raw of text.split("\n")) {
+    const key = stableAnimation(raw);
+    if (
+      key &&
+      key === previous &&
+      (queueCount(raw) !== undefined ||
+        (raw !== priorRaw &&
+          /[✧✦]|\[(?:Expand|Collapse) Ctrl\+O\]/i.test(raw + priorRaw)))
+    ) {
+      priorRaw = raw;
+      continue;
+    }
+    out.push(key ?? raw);
+    previous = key;
+    priorRaw = raw;
+  }
+  return out.join("\n");
+}
 // Old pages may already have their heading timers removed. Compact the
 // displayed copy only, preserving file offsets, distinct tools and numbers.
 export function compactHistory(text: string) {
+  text = compactAnimations(text);
   if (
     !/^[ \t]*[▸▾].*(?:Thought|思考)[:：]|RECENT SESSIONS\s+\/sessions/im.test(
       text,
@@ -274,7 +304,12 @@ export async function historyPage(dir: string, id: string, offset: number) {
     while (end < bytesRead && end > 0 && (buffer[end] & 192) === 128) end--;
     const page = buffer.toString("utf8", 0, end);
     return {
-      text: record.format === 2 ? page : compactHistory(page),
+      text:
+        record.format === 3
+          ? page
+          : record.format === 2
+            ? compactAnimations(page)
+            : compactHistory(page),
       next: offset + end < size && end ? offset + end : null,
     };
   } finally {
@@ -298,9 +333,10 @@ export class ScreenRecorder {
         ?.translateToString(true, 0, this.edge) ?? "";
     if (/^\s*(?:★\s*公告\s*[｜|]|[⠀-⣿]\s*Running(?:…|\.\.\.))/.test(line))
       return "";
-    return stableHeading(
-      this.edge ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd() : line,
-    );
+    const clipped = this.edge
+      ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd()
+      : line;
+    return stableAnimation(clipped) ?? stableHeading(clipped);
   }
   private streaming = false;
   private partial?: {
