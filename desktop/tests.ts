@@ -395,7 +395,8 @@ test(
  process.stdin.on('data',x=>{buf+=x;if(!buf.endsWith('\\r'))return
  const m=buf.match(/编号 ([a-f0-9]+)/)
  if(!m){const dir=JSON.parse(buf.split('输出目录 ')[1].split('。任务 JSON')[0]);require('fs').writeFileSync(dir+'/final.md','OK\\npassword=hidden')}
- draw((m?'CA'+m[1]+' PASS':'OK')+'\\r\\n❖ Worked for 1s')
+ if(m)process.stdout.write('\\x1b[2J\\x1b[H⠋ 排队中：您所有已打开窗口中共有2个消息正在排队，请稍候…\\r\\n│ > 补充指令（Enter 排队等待发送）...\\r\\n│ (Cycle shift+tab) | test | Agent: Standard')
+ setTimeout(()=>draw((m?'CA'+m[1]+' PASS':'OK')+'\\r\\n❖ Worked for 1s'),m?1800:0)
  })
  `,
       { mode: 0o755 },
@@ -433,8 +434,11 @@ test(
       await b.execute(3, "v1");
       assert.deepEqual(ids, ["review", "worker", "review"]);
       assert.equal(b.pendingIssue, undefined);
-      assert.match(messages[0], /OK\n\[已脱敏\]/);
-      assert.equal(messages[1], "closed");
+      assert.match(messages[0], /^入站审查排队中/);
+      assert.match(messages[1], /^出站审查排队中/);
+      assert.match(messages[2], /OK\n\[已脱敏\]/);
+      assert.equal(messages[3], "closed");
+      assert.equal(messages.length, 4);
     } finally {
       b.queue.db.close();
       rmSync(dir, { recursive: true });
@@ -1836,6 +1840,7 @@ test(
                 "docker(){",
                 'test "$1" = exec || exit 21; shift',
                 'if [ "$1" = -it ]; then shift 3; fi',
+                'if [ "$1" = -w ] && [ "$2" = /tmp ]; then echo "chdir to cwd" >&2; exit 126; fi',
                 'if [ "$1" = -w ]; then cd "$2" || exit 22; shift 2; fi',
                 'test "$1" = mock || exit 23; shift',
                 'export BASH_ENV="$FIXTURE/env"; exec "$@"',
@@ -3015,4 +3020,98 @@ test("新归档合并同一屏幕行的持续写入，保留独立的相同输�
   assert.equal(rows.filter((l) => l.includes("测试行")).length, 1);
   assert.ok(rows.includes("   这是测试行" + "文".repeat(9)));
   assert.equal(rows.filter((l) => l === "42").length, 2);
+});
+
+test("#142 审查启动失败区分 Docker、Bash 和私有目录，不回显输出", () => {
+  for (const [output, code, label] of [
+    ["chdir to cwd failed", 126, "审查启动目录 /"],
+    ["permission denied", 126, "Bash"],
+    ["ak-review-tmp-unavailable", 2, "临时目录 /tmp"],
+    ["ak-review-cd-failed", 2, "私有审查目录"],
+  ] as const) {
+    const message = terminalFailure(
+      output + " confidential",
+      code,
+      true,
+    ).message;
+    assert.ok(message.includes(label));
+    assert.doesNotMatch(message, /项目目录|confidential/);
+  }
+});
+
+test("#143 区分真正排队、输入提示与引用中的排队状态", () => {
+  const q = " ⠙ 排队中：您所有已打开窗口中共有2个消息正在排队，请稍候… (32.9s)";
+  const input = " │ > 补充指令（Enter 排队等待发送）...";
+  assert.equal(identify([q, input]).label, "模型排队中");
+  assert.equal(identify([" ┃ " + q, input]).label, "运行中");
+  assert.equal(identify([input]).label, "运行中");
+  assert.notEqual(
+    identify([q, " │ > Anything I can assist you with?"]).label,
+    "模型排队中",
+  );
+});
+test("#143 过滤启动面板和输入草稿，保留提交内容、暂停和独立工具结果", () => {
+  const old = [
+    "    ██████  ███████",
+    "   │ RECENT SESSIONS   /sessions │",
+    "   │ 旧任务 │",
+    "   │ > 当前任务 │",
+    "   │ Default (Cycle shift+tab) │",
+    " ┃ 当前任务",
+    "   ▸ Thought: 检查",
+    "   检查当前结果是否",
+    "   检查当前结果是否完整",
+    "   testing the last word wrap",
+    "   testing the last word",
+    "   wrapping into a new line",
+    "   123456",
+    "   1234567",
+    "   ▸ Bash (test)",
+    "   ▸ Bash (test)",
+    "   12345678",
+    "   123456789",
+    "[2026-12-30T08:30:00Z] 已暂停",
+    "[2026-12-30T08:32:00Z] 已退出",
+  ].join("\n");
+  const view = compactHistory(old);
+  assert.doesNotMatch(view, /███|旧任务|RECENT|Cycle/);
+  assert.equal(view.match(/当前任务/g)?.length, 1);
+  assert.equal(view.match(/检查当前结果/g)?.length, 1);
+  assert.equal(view.match(/testing the last word/g)?.length, 1);
+  assert.match(view, /123456\n   1234567/);
+  assert.equal(view.match(/Bash/g)?.length, 2);
+  assert.match(view, /12345678\n   123456789/);
+  assert.match(view, /已暂停[\s\S]*已退出/);
+});
+test("#143 标题滚出视口、行号变化后仍合并流式输出，保留同时可见的独立行", async () => {
+  const t = new Terminal({ allowProposedApi: true, cols: 100, rows: 8 });
+  const rows: string[] = [];
+  const r = new ScreenRecorder(t, { rows: (l) => rows.push(...l) }, (fn) =>
+    fn(),
+  );
+  const draw = async (lines: string[]) => {
+    await new Promise<void>((resolve) =>
+      t.write("\x1b[2J\x1b[H" + lines.join("\r\n"), resolve),
+    );
+    r.capture();
+  };
+  try {
+    await draw(["   ▸ Thought: 小结", "", "   这是一段正在"]);
+    await draw(["", "   这是一段正在输出的"]);
+    await draw([
+      "   这是一段正在输出的中文",
+      "   同屏内容一",
+      "   同屏内容一二",
+    ]);
+    await draw(["   ▸ Bash (echo 1)", "   ▸ Bash (echo 1)"]);
+    r.finish();
+    assert.deepEqual(
+      rows.filter((x) => x.includes("正在")),
+      ["   这是一段正在输出的中文"],
+    );
+    assert.equal(rows.filter((x) => x.includes("同屏")).length, 2);
+    assert.equal(rows.filter((x) => x.includes("Bash")).length, 2);
+  } finally {
+    t.dispose();
+  }
 });

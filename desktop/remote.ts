@@ -357,8 +357,24 @@ export function processScript(pid: number, start: string, stop: boolean) {
 
 // Only send fixed classifications across the terminal boundary. A Docker PTY
 // may merge stderr into stdout; neither stream is safe to put in activity logs.
-export function terminalFailure(output: string, code?: number) {
+export function terminalFailure(output: string, code?: number, review = false) {
   const suffix = Number.isInteger(code) ? "（退出码 " + code + "）" : "";
+  if (review && /ak-review-tmp-unavailable/.test(output))
+    return Error(
+      "审查临时目录 /tmp 不存在或不可进入" +
+        suffix +
+        "，请检查容器挂载与目录权限。",
+    );
+  if (review && /ak-review-cd-failed/.test(output))
+    return Error(
+      "无法进入刚创建的私有审查目录" + suffix + "，请检查 /tmp 权限及挂载。",
+    );
+  if (review && code === 126)
+    return Error(
+      (/chdir to cwd|working directory/i.test(output)
+        ? "Docker 无法进入审查启动目录 /，请检查容器根目录挂载及运行时"
+        : "审查启动命令无法执行，请检查容器 Bash 执行权限和登录脚本") + suffix,
+    );
   if (/ak-proc-unavailable|\/proc\/\d+\/stat:/.test(output))
     return Error(
       "读取容器 PID 或进程启动时间失败" +
@@ -419,11 +435,16 @@ export async function remoteTerminal(
   const script =
     "type -P codeagent >/dev/null || { echo 'codeagent: command not found' >&2; exit 127; }; " +
     (review
-      ? "umask 077; mkdir -m 700 -- " + quote(cwd) + " || exit 2; "
+      ? "umask 077; if ! test -d /tmp || ! test -x /tmp; then echo ak-review-tmp-unavailable >&2; exit 2; fi; mkdir -m 700 -- " +
+        quote(cwd) +
+        " || exit 2; "
       : "") +
     "cd -- " +
     quote(cwd) +
-    " || exit 2; s=$(cat /proc/$$/stat) || { echo ak-proc-unavailable >&2; exit 2; }; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); [[ $tick =~ ^[0-9]+$ ]] || { echo ak-proc-unavailable >&2; exit 2; }; printf '\\n" +
+    (review
+      ? " || { echo ak-review-cd-failed >&2; exit 2; }; "
+      : " || exit 2; ") +
+    "s=$(cat /proc/$$/stat) || { echo ak-proc-unavailable >&2; exit 2; }; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); [[ $tick =~ ^[0-9]+$ ]] || { echo ak-proc-unavailable >&2; exit 2; }; printf '\\n" +
     marker +
     '%s:%s\\n\' "$$" "$tick"; exec ' +
     ["codeagent", ...args].join(" ");
@@ -464,7 +485,7 @@ export async function remoteTerminal(
                   " 2>/dev/null || true; fi\n" +
                   'echo "$status"'
               : check,
-            review ? "/tmp" : "",
+            review ? "/" : "",
           );
           if (state.trim() === "gone") {
             confirmed = true;
@@ -514,7 +535,7 @@ export async function remoteTerminal(
         clearTimeout(timer);
         const elapsed = Math.round((Date.now() - began) / 100) / 10 + " 秒";
         if (!pid) {
-          const detail = terminalFailure(initial + "\n" + stderr, code);
+          const detail = terminalFailure(initial + "\n" + stderr, code, review);
           reject(
             Error(
               "远程终端启动失败 · " +
@@ -551,7 +572,7 @@ export async function remoteTerminal(
       ssh.once("error", (e) => ended(sshFailure(e).message));
       ssh.once("close", () => ended("SSH 连接关闭"));
       ssh.exec(
-        docker(r, script, true, review ? "/tmp" : cwd),
+        docker(r, script, true, review ? "/" : cwd),
         { pty: { term: "xterm-256color", cols: 142, rows: 42 } },
         (err, stream) => {
           if (err) return ended("SSH 拒绝打开 PTY 或执行通道");

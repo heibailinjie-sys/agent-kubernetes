@@ -331,6 +331,20 @@ export function identify(lines: string[]) {
   });
   if (/Navigate ↑\s*↓.*Select enter.*(?:Close|Back) esc/.test(text))
     return status("menu", "模型菜单");
+  // A queued model still owns an active turn. Never match the input hint
+  // or a quoted screen inside the review payload.
+  if (
+    i >= 0 &&
+    /补充指令/.test(lines[i]) &&
+    lines
+      .slice(Math.max(0, i - 8), i)
+      .some((l) =>
+        /^\s*[⠀-⣿]?\s*排队中[：:]\s*您所有已打开窗口中共有\s*\d+\s*个消息正在排队/.test(
+          l,
+        ),
+      )
+  )
+    return status("running", "模型排队中");
   const running = (i < 0 ? lines : lines.slice(Math.max(0, i - 10), i)).find(
     (l) => /^\s*[⠀-⣿]?\s*Running(?:…|\.\.\.)/.test(l),
   );

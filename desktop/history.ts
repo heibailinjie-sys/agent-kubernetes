@@ -47,7 +47,7 @@ export type RecordInfo = Pick<
   | "binding"
   | "parent"
   | "repo"
-> & { session?: string; ended?: number; confirmed?: boolean };
+> & { format?: number; session?: string; ended?: number; confirmed?: boolean };
 export function historyPath(dir: string, id: string) {
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("无效历史编号");
   return join(dir, id + ".txt");
@@ -95,6 +95,7 @@ export class Transcript {
       repo,
     } = m;
     this.info = {
+      format: 2,
       id,
       profile,
       role,
@@ -167,16 +168,52 @@ export class Transcript {
   }
 }
 
-// Apply only to legacy pages with timed headings. Leave the original file
-// and byte offsets intact. Do not merge distinct tool calls or numeric output.
+// Mask known CLI panels in place to keep terminal row offsets stable.
+function conversationRows(rows: string[]) {
+  const result = rows.slice();
+  const welcome = rows.some((l) => /RECENT SESSIONS\s+\/sessions/.test(l));
+  for (let i = 0; i < rows.length; i++) {
+    const s = rows[i].trim();
+    if (
+      /^(?:● 当前终端非推荐终端|● New version available:|Interrupt esc\s+.*Alt\+P|[☰≡].*\? help|▀{12,}\s*$)/.test(
+        s,
+      ) ||
+      (welcome &&
+        /^(?:[█ ]{12,}|\d+ extension update|信息由AI生成，可能有误)/.test(s))
+    )
+      result[i] = "";
+    if (!/^│\s*(?:>\s|RECENT SESSIONS\s+\/sessions)/.test(s)) continue;
+    let end = i;
+    while (end < rows.length && /^\s*│/.test(rows[end])) end++;
+    if (
+      !s.includes("RECENT SESSIONS") &&
+      !rows.slice(i, end).some((x) => x.includes("(Cycle shift+tab)")) &&
+      !(welcome && /^\s*│\s*>/.test(s))
+    )
+      continue;
+    const from = i > 0 && /^\s*╭─{10,}/.test(rows[i - 1]) ? i - 1 : i;
+    result.fill("", from, end + Number(/^\s*╰─{10,}/.test(rows[end] || "")));
+    i = end - 1;
+  }
+  return result;
+}
+const activityHeading = /^\s*(?:▸\s*)?[▸▾]\s*(?:Thought|思考)[:：]/i;
+// Old pages may already have their heading timers removed. Compact the
+// displayed copy only, preserving file offsets, distinct tools and numbers.
 export function compactHistory(text: string) {
-  if (!/\[(?:Collapse|Expand) Ctrl\+O\]/i.test(text)) return text;
+  if (
+    !/^[ \t]*[▸▾].*(?:Thought|思考)[:：]|RECENT SESSIONS\s+\/sessions/im.test(
+      text,
+    )
+  )
+    return text;
   const out: string[] = [];
   let headingIndex = -1,
     last = -1;
-  for (const raw of text.split("\n")) {
+  const rows = conversationRows(text.split("\n"));
+  for (const [index, raw] of rows.entries()) {
     const line = stableHeading(raw);
-    if (line !== raw) {
+    if (line !== raw || activityHeading.test(line)) {
       const previous = out[headingIndex];
       if (
         previous &&
@@ -191,7 +228,7 @@ export function compactHistory(text: string) {
       headingIndex = -1;
       last = -1;
     } else if (headingIndex >= 0 && line.trim()) {
-      if (last >= 0 && streamingExtension(out[last], line)) {
+      if (last >= 0 && streamingExtension(out[last], line, rows[index + 1])) {
         out[last] = line;
         continue;
       }
@@ -202,7 +239,19 @@ export function compactHistory(text: string) {
   }
   return out.join("\n");
 }
-function streamingExtension(prev: string, next: string) {
+function streamingExtension(prev: string, next: string, following?: string) {
+  if (!/\p{L}/u.test(prev)) return false;
+  // Word wrap can shorten a row when the last word moves onto the next
+  // line. Require positive evidence for the displaced text before merging.
+  if (
+    next.length >= 24 &&
+    prev.length > next.length &&
+    prev.startsWith(next) &&
+    /^ {3,}\S/.test(next)
+  ) {
+    const tail = prev.slice(next.length).trim();
+    return !!tail && !!following?.trimStart().startsWith(tail);
+  }
   return (
     /^ {3,}\S/.test(prev) &&
     (prev.trim().length >= 6 || /\p{Script=Han}{3}/u.test(prev)) &&
@@ -214,7 +263,7 @@ function streamingExtension(prev: string, next: string) {
 // Read one bounded UTF-8 page. Offsets point to byte boundaries, even in CJK output.
 export async function historyPage(dir: string, id: string, offset: number) {
   const { open } = await import("node:fs/promises");
-  loadRecord(dir, id);
+  const record = loadRecord(dir, id);
   if (!Number.isSafeInteger(offset) || offset < 0) throw Error("无效位置");
   const file = await open(historyPath(dir, id), "r");
   try {
@@ -223,8 +272,9 @@ export async function historyPage(dir: string, id: string, offset: number) {
     const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
     let end = Math.min(buffer.length - 1, bytesRead);
     while (end < bytesRead && end > 0 && (buffer[end] & 192) === 128) end--;
+    const page = buffer.toString("utf8", 0, end);
     return {
-      text: compactHistory(buffer.toString("utf8", 0, end)),
+      text: record.format === 2 ? page : compactHistory(page),
       next: offset + end < size && end ? offset + end : null,
     };
   } finally {
@@ -252,9 +302,9 @@ export class ScreenRecorder {
       this.edge ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd() : line,
     );
   }
+  private streaming = false;
   private partial?: {
     row: string;
-    index: number;
     buffer: string;
     following: string[];
   };
@@ -357,7 +407,7 @@ export class ScreenRecorder {
         )
           ? box
           : undefined);
-      const rows = raw.map((_, i) => this.row(b.baseY + i));
+      const rows = conversationRows(raw.map((_, i) => this.row(b.baseY + i)));
       if (!rows.some((r) => r.trim())) return;
       // Match unchanged rows even when the TUI moves its panels. Keep the
       // multiplicity of identical messages on the same screen.
@@ -365,10 +415,9 @@ export class ScreenRecorder {
       for (const line of this.previous[b.type])
         remaining.set(line, (remaining.get(line) ?? 0) + 1);
       const added: string[] = [];
-      let lastIndex = -1,
-        position = -1;
+      let position = -1;
       let gap = false;
-      for (const [index, row] of rows.entries()) {
+      for (const row of rows) {
         if (!row.trim()) {
           gap = added.length > 0;
           continue;
@@ -380,32 +429,31 @@ export class ScreenRecorder {
         }
         if (gap) added.push("");
         added.push(row);
-        if (/^ {3,}[\p{L}"'“(]/u.test(row)) {
-          lastIndex = index;
+        if (activityHeading.test(row)) this.streaming = true;
+        else if (/^\s*(?:[▸▾✦┃❖]|⊘ )/.test(row)) this.streaming = false;
+        else if (this.streaming && /^ {3,}\S/.test(row))
           position = added.length - 1;
-        }
         gap = false;
       }
       this.previous[b.type] = rows;
       if (!added.length) return;
       const partial = this.partial;
-      // Coalesce only replacements of the same indented line inside a live
-      // expanded block. Preserve two identical lines visible simultaneously.
+      // The heading can scroll away and a new row can appear at a different
+      // Y after reflow. Only merge if the old version has left the screen.
       if (
         partial &&
         partial.buffer === b.type &&
         !rows.includes(partial.row) &&
-        streamingExtension(partial.row, rows[partial.index] ?? "") &&
-        added[0] === rows[partial.index]
+        streamingExtension(partial.row, added[0], added[1])
       ) {
         partial.row = added.shift()!;
         if (!added.length) return;
         position--;
       }
       this.flushPartial();
-      if (position >= 0 && raw.some((l) => /\[Collapse Ctrl\+O\]/i.test(l))) {
+      if (position >= 0 && this.streaming) {
         const [row, ...following] = added.splice(position);
-        this.partial = { row, index: lastIndex, buffer: b.type, following };
+        this.partial = { row, buffer: b.type, following };
       }
       if (added.length) this.log.rows(added);
     });

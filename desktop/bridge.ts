@@ -638,6 +638,11 @@ export class Bridge {
     }
   }
   private closingReview?: Agent;
+  // All pieces, debug frames and retries of this issue share a notice budget.
+  private queueNotices = new WeakMap<
+    AbortSignal,
+    (dir: "in" | "out") => Promise<void>
+  >();
   async review(
     n: number,
     dir: "in" | "out",
@@ -762,6 +767,7 @@ export class Bridge {
         );
       throw e;
     }
+    let notified = false;
     const cancel = () => {
       if (signal.reason instanceof Closed) this.closingReview = a;
       a.stop();
@@ -784,6 +790,14 @@ export class Bridge {
           );
         if (a.closed || a.error || a.state.phase === "interrupted")
           throw Error("独立审查未完成");
+        if (
+          !notified &&
+          a.state.phase === "running" &&
+          a.state.label === "模型排队中"
+        ) {
+          notified = true;
+          await this.queueNotices.get(signal)?.(dir);
+        }
         if (a.state.phase === "done")
           return decision(a.screen, nonce, dir, text);
       }
@@ -973,6 +987,26 @@ export class Bridge {
     q.mark(n, "desktop");
     try {
       const { prompt, title } = await verify();
+      const nextNotice = { in: 0, out: 0 };
+      this.queueNotices.set(signal, async (dir) => {
+        if (Date.now() < nextNotice[dir] || this.exit || signal.aborted) return;
+        nextNotice[dir] = Date.now() + 300000;
+        const stage = dir === "in" ? "入站审查" : "出站审查";
+        log(stage + "排队中");
+        try {
+          await verify();
+          signal.throwIfAborted();
+          // Static status only. No user input, screen text or nested reviews.
+          await this.api(path + "/comments", "POST", {
+            body:
+              stage +
+              "排队中，正在等待本地模型资源。程序将自动继续，无需重复派单。",
+          });
+        } catch (e) {
+          if (signal.aborted || e instanceof Closed) throw e;
+          log(stage + "排队通知未发送，继续审查");
+        }
+      });
       guard = setInterval(async () => {
         if (checking || closing || this.exit) return;
         checking = true;

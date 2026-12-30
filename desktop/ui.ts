@@ -275,7 +275,7 @@ function home() {
         .filter((r: any) => r.profile === profile && issue === r.issue)
         .map(
           (r: any) =>
-            `<button class="review-link" data-op="openReviews" data-group="${esc(r.key)}" title="打开该组全部审查终端（调试）">${esc(r.label)}${r.count > 1 ? " ×" + r.count : ""}</button>`,
+            `<button class="review-link" data-op="openReviews" data-group="${esc(r.key)}" title="打开该组全部审查终端（调试）">${esc(r.queued === r.count && r.queued ? r.label.replace(/中$/, "排队中") : r.label)}${r.queued && r.queued < r.count ? "（排队 " + r.queued + "）" : ""}${r.count > 1 ? " ×" + r.count : ""}</button>`,
         )
         .join("");
     const targets = d.profiles

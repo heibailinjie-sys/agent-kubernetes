@@ -482,6 +482,9 @@ function setup() {
         const reviews = [...groups.values()].map(({ ids, ...group }) => ({
           ...group,
           count: ids.length,
+          queued: ids.filter(
+            (id) => agents.get(id)?.state.label === "模型排队中",
+          ).length,
           created: agents.get(ids[0])!.meta.created,
         }));
         return {
