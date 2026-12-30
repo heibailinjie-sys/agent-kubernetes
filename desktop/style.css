@@ -795,3 +795,11 @@ body:has(#guide[open]) {
 #screen.transcript.wrapped{white-space:pre-wrap;overflow-wrap:anywhere}
 #screen.transcript{white-space:pre;min-width:0;color:#e1e9f8;font:15px/1.55 Consolas,monospace;overflow:auto;user-select:text;margin:0;}
 #archivePages {gap:8px}
+
+.item { position: relative; }
+.session-link { padding: 0; border: 0; background: transparent; text-align: left; justify-content: flex-start; }
+.session-link::after { content: ""; position: absolute; inset: 0; }
+.review-link { position: relative; display: block; margin: 3px 0 0 auto; padding: 2px 6px; min-height: 0; font-size: 12px; color: var(--blue); }
+.item .review-link { margin-left: 0; }
+#pager { justify-content: center; padding: 12px; border-top: 1px solid #edf0f6; font-size: 13px; }
+#pager[hidden] { display: none; }

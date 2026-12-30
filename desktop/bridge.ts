@@ -656,13 +656,15 @@ export class Bridge {
           );
         }
         const reason =
-          e instanceof InputReadyTimeout
-            ? "输入框未就绪"
-            : e instanceof Error && e.name === "TimeoutError"
-              ? "超时"
-              : e instanceof Error && /判定|脱敏范围|入站指令/.test(e.message)
-                ? "判定格式无效"
-                : "审查进程启动或运行异常";
+          e instanceof Error && e.message === "审查指令未确认提交"
+            ? e.message
+            : e instanceof InputReadyTimeout
+              ? "输入框未就绪"
+              : e instanceof Error && e.name === "TimeoutError"
+                ? "超时"
+                : e instanceof Error && /判定|脱敏范围|入站指令/.test(e.message)
+                  ? "判定格式无效"
+                  : "审查进程启动或运行异常";
         this.sys.log(
           "#" +
             n +
@@ -735,10 +737,7 @@ export class Bridge {
           .map((l, i) => i + 1 + " " + l)
           .join("\n"),
       );
-    const timer = AbortSignal.any([
-      signal,
-      AbortSignal.timeout(this.cfg.review_timeout * 1000),
-    ]);
+    const timer = AbortSignal.any([signal, AbortSignal.timeout(5 * 60 * 1000)]);
     timer.throwIfAborted();
     const a = await this.sys.start(
       "review",
@@ -757,6 +756,7 @@ export class Bridge {
       for (;;) {
         await sleep(200);
         timer.throwIfAborted();
+        if (a.error === "审查指令未确认提交") throw Error(a.error);
         if (a.closed || a.error || a.state.phase === "interrupted")
           throw Error("独立审查未完成");
         if (a.state.phase === "done")
@@ -902,7 +902,7 @@ export class Bridge {
             (err instanceof ReviewFailure
               ? "已尝试 3 次，原因是" + err.message + "。"
               : "") +
-            "请检查本地审查进程和超时设置，勿重复派单。"
+            "请检查本地审查进程和模型响应，勿重复派单。"
           : "最终答复审查失败，未发布答复内容。请检查本地审查记录。";
       save({
         phase: "delivery",
@@ -1101,7 +1101,11 @@ export class Bridge {
             return;
           }
           if (!(await session.pauseForControl(signal))) {
-            ack("未确认暂停，未发送纠偏指令。");
+            ack(
+              session.state.phase === "draft"
+                ? "暂停后输入框仍有草稿，未提交。请人工检查、清空草稿并交还程序，再确认暂停状态。"
+                : "未确认暂停，未发送纠偏指令。",
+            );
             return;
           }
           save({ paused: true });

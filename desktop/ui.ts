@@ -93,11 +93,25 @@ function home() {
   <div id="targets"></div>
   <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <input class="push" id="historySearch" placeholder="搜索会话、Issue 或目录" aria-label="搜索会话"><div class="tabs"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="history">历史会话</button></div></div>
- <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>时长</span><span></span></div><div id="rows"></div></section>
+ <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>时长</span><span></span></div><div id="rows"></div><nav class="row" id="pager" aria-label="会话分页" hidden><button id="prevPage">上一页</button><span id="pageInfo" aria-live="polite"></span><button id="nextPage">下一页</button></nav></section>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
   let records: any[] = [],
     seenRevision = -1;
+  const pages = new Map<string, number>(),
+    pageSize = 10;
+  for (const [id, delta] of [
+    ["prevPage", -1],
+    ["nextPage", 1],
+  ] as const)
+    el(id).onclick = () => {
+      pages.set(filter, (pages.get(filter) ?? 1) + delta);
+      render(last);
+      el("historySearch")
+        .closest(".sectionTitle")
+        ?.scrollIntoView({ block: "nearest" });
+    };
   el("historySearch").oninput = () => {
+    pages.clear();
     if (last) render(last);
   };
   let filter = "all",
@@ -234,6 +248,8 @@ function home() {
   );
   el("rows").onclick = (e) => {
     const b = (e.target as Element).closest("button");
+    if (b?.dataset.op === "openReviews")
+      return void req("openReviews", b.dataset.profile);
     if (b?.dataset.id)
       req(b.dataset.past ? "readHistory" : "open", b.dataset.id);
   };
@@ -253,6 +269,17 @@ function home() {
     start.disabled = !d.profiles.some(
       (p: any) => !p.watch && !p.starting && !p.missing.length,
     );
+    const reviewButtons = (profile: string, issue?: number) =>
+      (d.reviews ?? [])
+        .filter(
+          (r: any) =>
+            r.profile === profile && (issue === undefined || issue === r.issue),
+        )
+        .map(
+          (r: any) =>
+            `<button class="review-link" data-op="openReviews" data-profile="${esc(r.key)}" title="打开该组全部审查终端（调试）">${issue === undefined ? "#" + Number(r.issue) + " " : ""}${esc(r.label)}${r.count > 1 ? " ×" + r.count : ""}</button>`,
+        )
+        .join("");
     const targets = d.profiles
       .map((p: any) => {
         const id = esc(p.id),
@@ -267,7 +294,7 @@ function home() {
         <small class="cut" title="${esc(details)}">${esc(details)}</small>
         ${missing ? `<small class="warn">监听还缺少 ${esc(p.missing.join("、"))}</small>` : ""}</div>
         <div class="target-state"><span class="pill ${state}">${esc(p.message)}</span>
-        <small>${p.onlineIssue ? "在线单 #" + p.onlineIssue : ""}${p.active ? " · 执行 #" + p.active : ""}</small></div>
+        <small>${p.onlineIssue ? "在线单 #" + p.onlineIssue : ""}${p.active ? " · 执行 #" + p.active : ""}</small>${reviewButtons(p.id)}</div>
         <div class="row actions"><button class="bare" data-profile="${id}" data-op="configure" aria-label="设置 ${esc(p.tag)}" title="设置">${icon("gear")}</button>
         <button class="bare" data-profile="${id}" data-op="new" title="${p.project ? "新建会话" : "请先在设置中配置项目目录"}" aria-label="新建会话 ${esc(p.tag)}" ${p.project ? "" : "disabled"}>${icon("terminal", 18)}</button>
         <button class="${!p.watch && !missing && !p.starting ? "primary" : ""}" data-profile="${id}" data-op="listen" ${missing || p.starting ? "disabled" : ""}>${p.watch ? "暂停接单" : "开始监听"}</button></div></section>`;
@@ -307,8 +334,17 @@ function home() {
         .toLowerCase()
         .includes(query),
     );
+    const total = Math.max(1, Math.ceil(rows.length / pageSize));
+    const page = Math.max(1, Math.min(total, pages.get(filter) ?? 1));
+    pages.set(filter, page);
+    el("pager").hidden = total === 1;
+    el("pageInfo").textContent =
+      `第 ${page} / ${total} 页 · 共 ${rows.length} 条`;
+    (el("prevPage") as HTMLButtonElement).disabled = page === 1;
+    (el("nextPage") as HTMLButtonElement).disabled = page === total;
     const html =
       rows
+        .slice((page - 1) * pageSize, page * pageSize)
         .map((a: any) => {
           const secs = Math.floor(((a.ended ?? Date.now()) - a.created) / 1000);
           const duration = [
@@ -318,10 +354,10 @@ function home() {
           ]
             .map((x) => ("0" + x).slice(-2))
             .join(":");
-          return `<button data-past="${a.closed ? "yes" : ""}" data-id="${esc(a.id)}" class="item ${a.phase === "running" ? "busy" : ""}"><span class="row slim"><span class="sq">${icon(a.role === "review" ? "shield" : "terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>${a.closed ? esc(new Date(a.created).toLocaleString()) + " · 历史会话" : "PID " + a.pid + " · " + (a.manual ? "人工控制" : a.role === "review" ? "只读" : "程序控制")}</small></span></span><span>${roleName(a.role)}</span><span>${badge(a)}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${icon("arrow")}</button>`;
+          return `<div class="item ${a.phase === "running" ? "busy" : ""}"><button data-past="${a.closed ? "yes" : ""}" data-id="${esc(a.id)}" class="row slim session-link"><span class="sq">${icon("terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>${a.closed ? esc(new Date(a.created).toLocaleString()) + " · 历史会话" : "PID " + a.pid + " · " + (a.manual ? "人工控制" : "程序控制")}</small></span></button><span>${roleName(a.role)}</span><span>${badge(a)}${!a.closed && a.role === "worker" ? reviewButtons(a.profile, a.issue) : ""}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${icon("arrow")}</div>`;
         })
         .join("") ||
-      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "history" ? "暂无匹配的历史会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
+      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "history" ? "暂无匹配的历史会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
     if (el("rows").innerHTML !== html && !el("rows").matches(":active"))
       el("rows").innerHTML = html;
     el("events").innerHTML = events(d.logs) || "<small>暂无活动</small>";
@@ -404,11 +440,6 @@ async function preferences() {
       "GitHub Token",
       "供监听账号读取任务、维护在线状态和回帖。使用对派单仓库有 Issues 读写权限的令牌。请勿把令牌写进 Issue 或授权范围。",
     ],
-    review_timeout: [
-      "审查超时（秒）",
-      "每次独立审查最多等待的秒数，范围为 5 到 600。执行故障会额外重试两次，策略拒绝不重试。此项不限制实验运行时间。",
-      "45",
-    ],
     prompt_in: [
       "入站审查提示词",
       "任务执行前，告诉审查 Agent 哪些操作应当拒绝。留空保存可恢复默认规则。",
@@ -479,7 +510,7 @@ async function preferences() {
  </div>
  ${field("project", '<span class="row"><input id="project" placeholder="选择 CodeAgent 工作目录"><button type="button" data-pick="project">浏览…</button></span>', true)}
  <div class="wide row" id="localVersion"><small id="version" role="status">正在检测 CodeAgent…</small><button type="button" id="retry" style="display:none">重新检测</button></div>
- ${field("review_timeout", '<input type="number" min="5" max="600" id="review_timeout" required>')}</section>
+</section>
  <section class="panel fields"><h2 class="wide">GitHub Issue 监听</h2>
  ${field("repo", '<input id="repo" placeholder="owner/repository">')}
  ${field("authors", '<input id="authors" placeholder="多个用户名用逗号分隔">', true)}
@@ -492,7 +523,7 @@ async function preferences() {
    ${field("progress_interval", '<input id="progress_interval" type="number" min="10" max="3600" step="1" required>')}
    ${options.map(([key, label, hint]) => `<label class="check"><input type="checkbox" id="${key}"><span><b>${label}</b><small>${hint}</small></span></label>`).join("")}
  </details>
- <section class="panel fields"><h2 class="wide">独立审查</h2>
+ <section class="panel fields"><h2 class="wide">独立审查</h2><small class="wide">每次审查最长 5 分钟。执行故障最多重试两次，明确拒绝不重试。</small>
  <small class="wide">修改判定规则即可。程序会自动附加项目范围、待审内容和回复格式。留空保存会恢复默认规则。</small>
  <b>入站审查规则</b>
  <button class="push" type="button" id="reset_in">恢复入站默认</button>
@@ -537,7 +568,7 @@ async function preferences() {
     };
   }
   const fields =
-    "repo tag project authors scope poll progress_interval review_timeout auto prompt_in prompt_out"
+    "repo tag project authors scope poll progress_interval auto prompt_in prompt_out"
       .split(" ")
       .concat(options.map(([key]) => key));
   const input = (k: string) => el(k) as HTMLInputElement;

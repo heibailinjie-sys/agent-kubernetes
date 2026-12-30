@@ -65,7 +65,8 @@ export function listHistory(dir: string) {
   for (const file of readdirSync(dir)) {
     if (!/^[a-f0-9]{32}\.txt\.json$/.test(file)) continue;
     try {
-      out.push(loadRecord(dir, file.slice(0, 32)));
+      const record = loadRecord(dir, file.slice(0, 32));
+      if (record.role !== "review") out.push(record);
     } catch {
       /* One incomplete record must not hide others. */
     }
@@ -195,6 +196,16 @@ export class ScreenRecorder {
     normal: [],
     alternate: [],
   };
+  private edge?: number;
+  private row(index: number) {
+    const line =
+      this.term.buffer.active
+        .getLine(index)
+        ?.translateToString(true, 0, this.edge) ?? "";
+    if (/^\s*(?:★\s*公告\s*[｜|]|[⠀-⣿]\s*Running(?:…|\.\.\.))/.test(line))
+      return "";
+    return this.edge ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd() : line;
+  }
   private overflow: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private finished = false;
@@ -242,7 +253,7 @@ export class ScreenRecorder {
           return;
         }
         if (!b.baseY) return;
-        const row = b.getLine(b.baseY - 1)?.translateToString(true) ?? "";
+        const row = this.row(b.baseY - 1);
         if (row !== this.previous[b.type].shift()) this.overflow.push(row);
         if (this.overflow.length >= 128) this.drain();
       }),
@@ -263,10 +274,30 @@ export class ScreenRecorder {
     this.record(() => {
       this.drain();
       const b = this.term.buffer.active;
-      const rows = Array.from(
+      // Detect the two-pane layout from its divider or editor border.
+      // Count cells on these width-one borders, never on CJK content.
+      const raw = Array.from(
         { length: this.term.rows },
         (_, i) => b.getLine(b.baseY + i)?.translateToString(true) ?? "",
       );
+      const divider = raw
+        .map((l) => l.match(/^( *▀{12,}) +─{10,}/)?.[1].length)
+        .find(Boolean);
+      const box = raw
+        .map((l) => l.match(/^ {0,3}╭─{12,}╮/)?.[0].length)
+        .findLast(Boolean);
+      this.edge =
+        divider ??
+        (box &&
+        box + 16 < this.term.cols &&
+        raw.some((l) =>
+          /Overview\s+Messages|▾ Stats|SESSION [\da-f]{8}-|Runtime\s+\d\d:/.test(
+            l,
+          ),
+        )
+          ? box
+          : undefined);
+      const rows = raw.map((_, i) => this.row(b.baseY + i));
       if (!rows.some((r) => r.trim())) return;
       // Match unchanged rows even when the TUI moves its panels. Keep the
       // multiplicity of identical messages on the same screen.

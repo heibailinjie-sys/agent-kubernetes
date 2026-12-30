@@ -7,12 +7,13 @@ import {
   probe,
   HostKey,
 } from "./remote";
-import { uid, hash } from "./core";
+import { uid, hash, reviewGroups } from "./core";
 import { installation } from "./codeagent";
 import {
   app,
   net,
   BrowserWindow,
+  screen,
   dialog,
   ipcMain,
   safeStorage,
@@ -104,7 +105,7 @@ function remember() {
     ),
   );
 }
-function open(key: string) {
+function open(key: string, cascade?: number) {
   const archived = key.startsWith("history:");
   const terminal = agents.get(key);
   if (terminal && !terminal.state.pid)
@@ -151,7 +152,22 @@ function open(key: string) {
   w.on("closed", () => windows.delete(key));
   const show = () => {
     if (w.isDestroyed()) return;
-    if (terminal || archived) w.maximize();
+    if (cascade !== undefined) {
+      const home = windows.get("home");
+      const area = (
+        home
+          ? screen.getDisplayMatching(home.getBounds())
+          : screen.getPrimaryDisplay()
+      ).workArea;
+      const offset = 24 * (cascade % 5);
+      w.setBounds({
+        x: area.x + offset,
+        y: area.y + offset,
+        width: Math.min(1390, Math.max(850, area.width - 100)),
+        height: Math.min(840, Math.max(580, area.height - 100)),
+      });
+      w.setTitle(terminal!.meta.title + " · " + (cascade + 1));
+    } else if (terminal || archived) w.maximize();
     w.show();
   };
   let failed = false;
@@ -232,11 +248,12 @@ function attach(meta: Meta) {
       warned = true;
       log(meta.title + " 历史写入失败，请检查本地磁盘与权限");
     }
-    if (m.exit) historyRevision++;
+    if (m.exit && meta.role !== "review") historyRevision++;
     const w = windows.get(meta.id);
     if (w && !w.isDestroyed()) w.webContents.send("frame", m);
     if (m.exit && !exiting) {
-      log(meta.title + (m.unconfirmed ? " 连接断开，退出未确认" : " 已退出"));
+      if (meta.role !== "review" || m.unconfirmed)
+        log(meta.title + (m.unconfirmed ? " 连接断开，退出未确认" : " 已退出"));
       remember();
       setTimeout(() => {
         if (!windows.has(meta.id)) agents.delete(meta.id);
@@ -301,14 +318,14 @@ function system(p: Profile): System {
       const a = attach({
         ...metadata(role, issue, label, cwd),
         profile: p.id,
-        archiveDir,
+        archiveDir: role === "review" ? undefined : archiveDir,
         repo: c.repo,
         binding: binding(p),
         resume,
         parent,
         showThought: c.show_thought,
       });
-      logFor("启动 " + label);
+      if (role !== "review") logFor("启动 " + label);
       try {
         await a.connect(entry, remote);
         remember();
@@ -444,15 +461,31 @@ function setup() {
       throw Error("窗口不可用");
     const w = windows.get(key)!;
     if (key === "home") {
-      if (op === "list")
+      if (op === "list" || op === "openReviews") {
+        const active = [...agents.values()].filter(
+          (a) => !a.closed && a.state.pid,
+        );
+        const groups = reviewGroups(active.map((a) => a.meta));
+        if (op === "openReviews") {
+          const ids = groups.get(arg)?.ids;
+          if (!ids) throw Error("此组审查已结束");
+          ids.forEach((id, i) => open(id, ids.length > 1 ? i : undefined));
+          return;
+        }
+        const reviews = [...groups.values()].map(({ ids, ...group }) => ({
+          ...group,
+          count: ids.length,
+        }));
         return {
+          reviews,
           historyRevision,
           profiles: profiles.map(summary),
-          agents: [...agents.values()]
-            .filter((a) => !a.closed && a.state.pid)
+          agents: active
+            .filter((a) => a.meta.role !== "review")
             .map((a) => a.publicInfo()),
           logs,
         };
+      }
       if (op === "history") {
         if (!existsSync(archiveDir)) return [];
         return listHistory(archiveDir).filter(
@@ -464,7 +497,7 @@ function setup() {
         return;
       }
       if (op === "open") {
-        if (!agents.has(arg))
+        if (!agents.has(arg) || agents.get(arg)?.meta.role === "review")
           throw Error("会话已结束或启动失败，请查看活动记录。");
         open(arg);
         return;

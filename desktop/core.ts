@@ -11,7 +11,6 @@ export type Config = {
   project: string;
   scope: string;
   authors: string[];
-  review_timeout: number;
   review_in: boolean;
   review_out: boolean;
   show_thought: boolean;
@@ -29,7 +28,6 @@ export const defaults: Config = {
   project: "",
   scope: "",
   authors: [],
-  review_timeout: 45,
   review_in: true,
   review_out: true,
   show_thought: true,
@@ -60,7 +58,6 @@ export function profileTemplate(c: Config) {
     scope: c.scope,
     poll: c.poll,
     progress_interval: c.progress_interval,
-    review_timeout: c.review_timeout,
     review_in: c.review_in,
     review_out: c.review_out,
     prompt_in: c.prompt_in,
@@ -108,15 +105,8 @@ export function settings(input: any, remote = false): Config {
     c.progress_interval > 3600
   )
     throw Error("进度上报间隔为 10–3600 秒的整数");
-  if (
-    !Number.isInteger(c.poll) ||
-    c.poll < 5 ||
-    c.poll > 300 ||
-    !Number.isInteger(c.review_timeout) ||
-    c.review_timeout < 5 ||
-    c.review_timeout > 600
-  )
-    throw Error("轮询间隔为 5–300 秒，审查超时为 5–600 秒");
+  if (!Number.isInteger(c.poll) || c.poll < 5 || c.poll > 300)
+    throw Error("轮询间隔为 5–300 秒");
   if (
     !remote &&
     c.project &&
@@ -258,6 +248,43 @@ export function workspaceTrustPrompt(lines: string[], cwd: string) {
       " Only proceed if you trust this configuration. No additional risks detected.",
   ].some((message) => rest === message.replace(/\s/g, ""));
 }
+// Limit matching to the contiguous rows of the current input box.
+function inputRows(lines: string[], i: number) {
+  const rows: string[] = [];
+  for (let j = i + 1; j < lines.length && /^\s*│/.test(lines[j]); j++)
+    rows.push(lines[j]);
+  return rows;
+}
+export function injectedDraft(lines: string[], sent: string, review = false) {
+  const i = lines.findLastIndex((l) => /^\s*│\s*>\s/.test(l));
+  if (i < 0 || !sent || identify(lines).phase !== "draft") return false;
+  const rows = inputRows(lines, i);
+  const end = rows.findIndex((l) => /^\s*│[^│]*\(Cycle shift\+tab\)/.test(l));
+  if (end < 0) return false;
+  const draft = [
+    lines[i].replace(/^\s*│\s*>\s/, ""),
+    ...rows.slice(0, end).map((l) => l.replace(/^\s*│/, "")),
+  ]
+    .map((l) => l.split("│")[0].trim())
+    .join("");
+  const compact = draft.replace(/\s/g, ""),
+    original = sent.replace(/\s/g, "");
+  if (review)
+    return /^\[Pasted text #\d+\]$/.test(draft) || compact === original;
+  // Long prompts scroll inside the editor. Require the unique result folder
+  // as well as the entire visible suffix when the beginning has scrolled off.
+  for (let j = i - 1; j >= 0; j--) {
+    if (/^\s*(?:┃|❖ Worked for)/.test(lines[j])) break;
+    if (/^\s*⊘ Interrupted after/.test(lines[j]))
+      return (
+        compact === original ||
+        (compact.length >= 80 &&
+          /\.codeagent-result-\d+-[a-f0-9]{12}/.test(compact) &&
+          original.endsWith(compact))
+      );
+  }
+  return false;
+}
 export function identify(lines: string[]) {
   const text = lines.join("\n"),
     pick = (re: RegExp) => text.match(re)?.[1]?.trim() || "";
@@ -266,8 +293,7 @@ export function identify(lines: string[]) {
   const footer =
     i < 0
       ? undefined
-      : lines
-          .slice(i + 1, i + 7)
+      : inputRows(lines, i)
           .map((l) =>
             l.match(
               /^\s*│\s*[^│|]*\(Cycle shift\+tab\)\s*\|\s*([^|│]+?)\s*(?:\|\s*Agent:|\s+@\s*✲\s*↵\s*▷\s*│)/,
@@ -743,4 +769,35 @@ export function frameMarkdown(frame: Frame, text: string) {
     "",
     "</details>",
   ].join("\n");
+}
+
+// The same Issue can have a control review and several outbound checks.
+// Use a stable group key so a click resolves current processes, even if a
+// check finishes or a retry starts between UI refreshes.
+export function reviewGroups(items: Meta[]) {
+  const groups = new Map<
+    string,
+    {
+      key: string;
+      profile?: string;
+      issue: number;
+      label: string;
+      ids: string[];
+    }
+  >();
+  for (const m of items) {
+    if (m.role !== "review") continue;
+    const label = m.title.endsWith("入站审查") ? "入站审查中" : "出站审查中";
+    const key = JSON.stringify([m.profile, m.issue, label]);
+    const group = groups.get(key) ?? {
+      key,
+      profile: m.profile,
+      issue: m.issue,
+      label,
+      ids: [] as string[],
+    };
+    group.ids.push(m.id);
+    groups.set(key, group);
+  }
+  return groups;
 }

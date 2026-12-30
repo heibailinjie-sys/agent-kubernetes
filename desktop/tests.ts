@@ -123,7 +123,7 @@ const sys: System = {
 test("config handles old options, excludes secrets and validates local paths", () => {
   assert.deepEqual(settings({ ...cfg, token: "example" }), cfg);
   assert.throws(() => settings({ ...cfg, project: "relative" }));
-  assert.throws(() => settings({ ...cfg, review_timeout: 0 }));
+  assert.deepEqual(settings({ ...cfg, review_timeout: 0 }), cfg);
 });
 test("issue scope", () => {
   assert.equal(parseIssue(issue, cfg), "read README");
@@ -421,13 +421,7 @@ test(
       }
       return Response.json(String(u).includes("comments") ? [] : issue);
     };
-    const b = new Bridge(
-      { ...cfg, project: dir, review_timeout: 8 },
-      "",
-      dir,
-      system,
-      http,
-    );
+    const b = new Bridge({ ...cfg, project: dir }, "", dir, system, http);
     try {
       await b.execute(3, "v1");
       assert.deepEqual(ids, ["review", "worker", "review"]);
@@ -2196,7 +2190,6 @@ test("新增 Agent 复制 GitHub 和审查配置，排除目标身份、凭据�
     ...cfg,
     poll: 37,
     progress_interval: 25,
-    review_timeout: 68,
     review_in: false,
     prompt_out: "保留指标",
     debug: true,
@@ -2212,7 +2205,6 @@ test("新增 Agent 复制 GitHub 和审查配置，排除目标身份、凭据�
     scope: source.scope,
     poll: 37,
     progress_interval: 25,
-    review_timeout: 68,
     review_in: false,
     review_out: source.review_out,
     prompt_in: source.prompt_in,
@@ -2646,4 +2638,165 @@ test("终端归档按实际坐标恢复中英文、覆盖、清屏和滚动，�
     t.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+import { injectedDraft } from "./core";
+test("暂停草稿只匹配当前中断及本轮已发指令，支持滚动长输入框", () => {
+  const lines = [
+    '输出目录 "/root/.codeagent-result-133-4ef1bcf38791"。',
+    ...Array.from({ length: 10 }, (_, i) => "任务分行测试第" + i + "项。"),
+  ];
+  const sent = "项目授权范围 只读。" + lines.join("");
+  const frame = [
+    "⊘ Interrupted after 49.3s",
+    ...lines.map(
+      (l, i) => " │ " + (i ? "  " : "> ") + l + " │    SESSION demo",
+    ),
+    " │ Bypass (Cycle shift+tab) | GLM    @  ✲  ↵  ▷   │",
+  ];
+  assert.equal(identify(frame).phase, "draft");
+  assert.equal(injectedDraft(frame, sent), true);
+  assert.equal(injectedDraft(frame.slice(1), sent), false);
+  assert.equal(injectedDraft(frame, sent + "改动"), false);
+  assert.equal(
+    injectedDraft(
+      linuxFrame(["⊘ Interrupted after 1s"], "│ > 人工内容 │"),
+      sent,
+    ),
+    false,
+  );
+  assert.equal(
+    injectedDraft(linuxFrame([], "│ > [Pasted text #1] │"), sent, true),
+    true,
+  );
+  assert.equal(
+    injectedDraft(linuxFrame([], "│ > 其他内容 │"), sent, true),
+    false,
+  );
+});
+test("动态侧栏和公告不重复写入正文，旧审查归档不列出", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-side-"));
+  try {
+    new Transcript(dir, metadata("review", 1, "old", dir)).finish(true);
+    const t = new Terminal({ cols: 80, rows: 8, allowProposedApi: true });
+    const m = metadata("worker", 1, "work", dir);
+    const a = new Transcript(dir, m);
+    const r = new ScreenRecorder(t, a, (fn) => fn());
+    for (let i = 0; i < 16; i++) {
+      const screen =
+        "\x1b[2J\x1b[H ★ 公告 ｜" +
+        i +
+        "\r\n " +
+        "▀".repeat(50) +
+        "  " +
+        "─".repeat(24) +
+        "\r\n ┃ 中文正文\x1b[3;54HRuntime 00:00:" +
+        i +
+        "\r\n独立输出" +
+        i;
+      await new Promise<void>((res) => t.write(screen, res));
+      r.capture();
+    }
+    r.finish();
+    a.finish(true);
+    t.dispose();
+    const log = readTranscript(historyPath(dir, m.id), "utf8");
+    assert.equal(log.match(/中文正文/g)?.length, 1);
+    assert.equal(log.match(/独立输出/g)?.length, 16);
+    assert.doesNotMatch(log, /公告|Runtime/);
+    assert.deepEqual(
+      listHistory(dir).map((h) => h.id),
+      [m.id],
+    );
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+for (const role of ["review", "worker"] as const)
+  test(
+    role === "review"
+      ? "审查吞掉首次回车后只补发回车且不归档"
+      : "暂停自动清除 CLI 退回的原文，确认空框后原进程继续",
+    { skip: process.platform === "win32", timeout: 20000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "ak-pty-")),
+        entry = join(dir, "fixture");
+      const a = new Agent(
+        { ...metadata(role, 3, "test", dir), archiveDir: dir },
+        () => {},
+      );
+      writeFileSync(
+        entry,
+        `#!/usr/bin/env node
+ process.stdin.setRawMode(true);
+ const review=${role === "review"};
+ const draw=(s,x="Anything I can assist you with?")=>process.stdout.write("\\x1b[2J\\x1b[H"+s+"\\r\\n│ > "+x+" │\\r\\n│ (Cycle shift+tab) | test | Agent: Standard");
+ draw("ready");
+ let pasted=0,enters=0;
+ process.stdin.on("data",x=>{
+ if(x.includes(21))return draw("⊘ Interrupted after 2s");
+ if(x.length===1 && x[0]===27)return draw("⊘ Interrupted after 2s","initial");
+ if(x.includes("initial")){pasted++;if(review)draw("ready","[Pasted text #1]");}
+ if(x.includes(13)){
+ if(++enters===1){if(!review)draw(" Running…");return;}
+ draw("pastes="+pasted+"\\r\\n❖ Worked for 1s");
+ }
+ });
+ `,
+        { mode: 0o755 },
+      );
+      try {
+        await a.connect(entry);
+        const signal = AbortSignal.timeout(15000);
+        await a.submit("initial", signal);
+        if (role === "worker") {
+          while (a.state.phase !== "running") {
+            signal.throwIfAborted();
+            await sleep(100);
+          }
+          assert.ok(await a.pauseForControl(signal));
+          assert.ok(await a.correct("continue", signal));
+        }
+        while (a.state.phase !== "done") {
+          signal.throwIfAborted();
+          await sleep(100);
+        }
+        assert.match(a.history, /pastes=1/);
+        if (role === "review")
+          assert.equal(
+            require("node:fs").existsSync(historyPath(dir, a.meta.id)),
+            false,
+          );
+      } finally {
+        a.stop();
+        for (let i = 0; i < 30 && !a.closed; i++) await sleep(100);
+        rmSync(dir, { recursive: true });
+      }
+    },
+  );
+
+import { reviewGroups } from "./core";
+test("同单多个出站审查全部保留，按方向、Agent 和 Issue 隔离", () => {
+  const item = (id: string, title = "回帖审查", profile = "p", n = 1) => ({
+    ...metadata("review", n, title, "."),
+    id,
+    profile,
+  });
+  const groups = reviewGroups([
+    item("a"),
+    item("b"),
+    item("c", "入站审查"),
+    item("d", undefined, "other"),
+    item("e", undefined, "p", 2),
+    metadata("worker", 1, "worker", "."),
+  ]);
+  assert.deepEqual(
+    [...groups.values()].map((g) => [g.label, g.ids]),
+    [
+      ["出站审查中", ["a", "b"]],
+      ["入站审查中", ["c"]],
+      ["出站审查中", ["d"]],
+      ["出站审查中", ["e"]],
+    ],
+  );
 });

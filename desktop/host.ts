@@ -13,7 +13,7 @@ import { createServer, Socket } from "node:net";
 import { createInterface } from "node:readline";
 import { spawn } from "node-pty";
 import { command, agentEnv } from "./codeagent";
-import { identify, Meta, toolHeader, Activity } from "./core";
+import { injectedDraft, identify, Meta, toolHeader, Activity } from "./core";
 
 async function start() {
   let boot = "";
@@ -56,7 +56,7 @@ async function start() {
       archiveError = true;
     }
   }
-  if (meta.archiveDir)
+  if (meta.archiveDir && meta.role !== "review")
     record(() => {
       journal = new Transcript(meta.archiveDir!, meta);
     });
@@ -75,6 +75,8 @@ async function start() {
   const changes: string[] = [],
     tools = new Set<string>();
   const activity = new Activity();
+  let submitted = "",
+    clearOnPause = false;
   let dispatched = false,
     pauseUntil = 0,
     held = false;
@@ -214,6 +216,16 @@ async function start() {
     if (detected && (!session || meta.role === "manual")) session = detected;
     record(() => journal?.observe(session));
     const next = identify(lines);
+    if (
+      clearOnPause &&
+      pauseUntil > Date.now() &&
+      next.phase === "draft" &&
+      injectedDraft(lines, submitted)
+    ) {
+      clearOnPause = false;
+      p.write("\x15");
+      change("暂停 · 已请求清除原指令草稿，等待空白输入框");
+    }
     // Resumed screens can still contain the previous turn's completion badge.
     if (
       meta.role === "worker" &&
@@ -434,6 +446,7 @@ async function start() {
       );
     if (m.op === "mode" && meta.role !== "review") {
       checkingStartup = false;
+      clearOnPause = false;
       manual = !!m.manual;
       if (manual) {
         clearTimeout(secondEsc);
@@ -447,6 +460,7 @@ async function start() {
       refresh();
       if ((manual && !m.local) || busy || info.phase !== "running") return;
       if (secondEsc) return;
+      clearOnPause = !!submitted;
       pauseUntil = Date.now() + 8500;
       // Separate writes: two adjacent escape bytes can be parsed as a key sequence.
       p.write("\x1b");
@@ -497,8 +511,53 @@ async function start() {
       held = false;
       pauseUntil = 0;
       pending = true;
+      submitted = m.text;
+      clearOnPause = false;
       busy = true;
       p.write("\x1b[200~" + m.text + "\x1b[201~");
+      if (review) {
+        // A slow TUI may swallow Enter while rendering a bracketed paste.
+        // Never re-paste. Retry only while the same editor contents persist.
+        const started = Date.now();
+        let attempts = 0,
+          last = started;
+        const confirm = () => {
+          if (stopping || finished) return;
+          refresh();
+          if (info.phase === "running" || info.phase === "done") {
+            pending = busy = false;
+            change("审查指令已确认提交");
+            return;
+          }
+          const now = Date.now();
+          // Once the paste leaves the editor, give the model the full
+          // review budget even if the running spinner is delayed.
+          if (now - started >= 12000 && (!attempts || info.phase === "draft")) {
+            send({ error: "审查指令未确认提交" });
+            return;
+          }
+          if (
+            attempts < 3 &&
+            now - last >= (attempts ? 2000 : 450) &&
+            ((!attempts && info.phase === "idle") ||
+              (info.phase === "draft" &&
+                now - since >= 300 &&
+                injectedDraft(screen(), submitted, true)))
+          ) {
+            p.write("\r");
+            change(
+              attempts
+                ? "审查草稿仍在，仅补发 Enter"
+                : "审查已发送 Enter，等待确认",
+            );
+            attempts++;
+            last = now;
+          }
+          setTimeout(confirm, 150);
+        };
+        setTimeout(confirm, 150);
+        return;
+      }
       setTimeout(() => {
         if (stopping) return;
         dispatched = true;
@@ -507,6 +566,8 @@ async function start() {
       }, 140);
       return;
     }
+    submitted = "";
+    clearOnPause = false;
     if (!manual || busy) throw Error("请先接管终端");
     checkingStartup = false;
     if (m.op === "key" && typeof m.text === "string" && m.text.length <= 65536)
