@@ -3594,3 +3594,55 @@ test("#150 新 TXT 的工具耗时原位更新，保留中文输出与独立的�
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+import { bypassCheck } from "./core";
+test("Windows 142×42 全宽重绘的软换行不能吞掉 Bypass 选项", async () => {
+  const t = new Terminal({ cols: 142, rows: 42, allowProposedApi: true });
+  try {
+    for (const selection of [1, 2, 3, 0]) {
+      const frame = bypassScreen(selection).map((s, i) =>
+        i >= 17 && i <= 24 ? "    " + s : s,
+      );
+      await new Promise<void>((resolve) =>
+        t.write(
+          "\x1b[H\x1b[2J" + frame.map((l) => l.padEnd(142)).join(""),
+          resolve,
+        ),
+      );
+      const physical: string[] = [],
+        logical: string[] = [];
+      for (let i = 0; i < t.rows; i++) {
+        const row = t.buffer.active.getLine(i)!;
+        const line = row.translateToString(true);
+        physical.push(line);
+        if (i && row.isWrapped) logical[logical.length - 1] += line;
+        else logical.push(line);
+      }
+      assert.equal(logical.length, 1);
+      assert.equal(bypassPrompt(logical), undefined);
+      assert.equal(
+        bypassCheck(physical, logical).action,
+        selection === 1 ? "down" : selection === 2 ? "accept" : undefined,
+      );
+    }
+  } finally {
+    t.dispose();
+  }
+});
+test("Bypass 真折行保留兼容性，额外内容、正文修改和缺失选项不确认", () => {
+  const original = bypassScreen(2);
+  const split = original.flatMap((l) =>
+    l.includes("Yes, I accept") ? [l.slice(0, 9), l.slice(9)] : [l],
+  );
+  assert.equal(bypassCheck(split, original).source, "软换行拼接");
+  const changed = original.map((l) => l.replace("ops team", "another team"));
+  assert.match(bypassCheck(changed).reason || "", /正文/);
+  for (const f of [
+    changed,
+    original.slice(0, 26),
+    ["extra", ...original],
+    bypassScreen(3),
+  ]) {
+    assert.equal(bypassCheck(f, [f.join("")]).action, undefined);
+  }
+});

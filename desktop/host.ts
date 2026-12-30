@@ -5,7 +5,7 @@ import {
   uid,
   returnedDraft,
   workspaceTrustPrompt,
-  bypassPrompt,
+  bypassCheck,
   terminalReply,
   privateReviewPath,
 } from "./core";
@@ -138,14 +138,15 @@ async function start() {
     // Re-read the live screen after each key. Never send Down and Enter together.
     // A resize can wrap the close glyph or separator onto the next physical
     // row. Join only soft wraps reported by xterm, preserving actual newlines.
+    const physical = screen();
     const lines: string[] = [];
     const buffer = term.buffer.active;
-    for (const [i, line] of screen().entries()) {
+    for (const [i, line] of physical.entries()) {
       if (i && buffer.getLine(buffer.baseY + i)?.isWrapped)
         lines[lines.length - 1] += line;
       else lines.push(line);
     }
-    const current = lines.join("\n");
+    const current = JSON.stringify([physical, lines]);
     if (candidate !== current) {
       candidate = current;
       return;
@@ -173,7 +174,7 @@ async function start() {
       return;
     }
     if (review || accepted) return;
-    const action = bypassPrompt(lines);
+    const { action, reason, source } = bypassCheck(physical, lines);
     if (
       !warningSeen &&
       lines.some((l) =>
@@ -183,8 +184,8 @@ async function start() {
       warningSeen = true;
       change(
         action
-          ? "Bypass · 已识别启动警告"
-          : "Bypass · 警告内容或选项不完整，等待刷新",
+          ? "Bypass · 已识别启动警告 · " + source
+          : "Bypass · " + reason + "，等待刷新",
       );
     }
     if (action === "down" && downCount < 2 && Date.now() - lastDown >= 2000) {
@@ -346,7 +347,7 @@ async function start() {
     send({
       status: {
         ...info,
-        startupProtocol: 3,
+        startupProtocol: 4,
         archiveError,
         session,
         manual,

@@ -149,21 +149,22 @@ export function parseIssue(issue: any, c: Config) {
   return m[1].trim();
 }
 // Only the complete startup warning is eligible. Never accept the persistent option.
-export function bypassPrompt(lines: string[]) {
+function inspectBypass(lines: string[]) {
   const rows = lines.map((l) => l.trim()).filter(Boolean);
   if (
     !/^WARNING: CodeAgent running in Bypass Permissions mode(?:\s+✕)?$/.test(
       rows[0] || "",
     )
   )
-    return;
+    return "警告标题或前置内容不匹配";
   const options = rows.slice(-5);
+  if (!/^3\. Yes, and don't ask again$/.test(options[2]))
+    return "第 3 项不匹配或被选中";
+  if (!/^─{10,}$/.test(options[3])) return "选项分隔线不匹配";
   if (
-    !/^3\. Yes, and don't ask again$/.test(options[2]) ||
-    !/^─{10,}$/.test(options[3]) ||
     !/^Select option ↑\s*↓ \| Confirm enter \| No, exit esc$/i.test(options[4])
   )
-    return;
+    return "底部按键提示不匹配";
   const notice =
     "In Bypass Permissions mode, CodeAgent will not ask for your approval before running potentially dangerous commands. " +
     "This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be restored if damaged. " +
@@ -172,7 +173,7 @@ export function bypassPrompt(lines: string[]) {
   if (
     rows.slice(1, -5).join("").replace(/\s/g, "") !== notice.replace(/\s/g, "")
   )
-    return;
+    return "警告正文不匹配";
   if (
     /^[>❯]\s+1\. No, exit$/.test(options[0]) &&
     options[1] === "2. Yes, I accept"
@@ -183,6 +184,23 @@ export function bypassPrompt(lines: string[]) {
     /^[>❯]\s+2\. Yes, I accept$/.test(options[1])
   )
     return "accept";
+  return "第 1、2 项或选中标记不匹配";
+}
+// A full-width ConPTY repaint may flag every row as wrapped. Validate each
+// representation as a whole. Never splice options from two different views.
+export function bypassCheck(physical: string[], logical = physical) {
+  const first = inspectBypass(physical);
+  if (first === "down" || first === "accept")
+    return { action: first, source: "屏幕原始行" } as const;
+  const joined = inspectBypass(logical);
+  if (joined === "down" || joined === "accept")
+    return { action: joined, source: "软换行拼接" } as const;
+  return {
+    reason: first === joined ? first : first + "，拼接后" + joined,
+  } as const;
+}
+export function bypassPrompt(lines: string[]) {
+  return bypassCheck(lines).action;
 }
 // xterm onData includes protocol replies as well as user keystrokes.
 // Match complete replies only. Never treat arrows, Enter or pasted text as replies.
