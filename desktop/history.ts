@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { Terminal } from "@xterm/headless";
-import { Meta, scrub } from "./core";
+import { Meta, scrub, stableHeading } from "./core";
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export function sessionFromScreen(lines: string[], allowBanner = true) {
   // The Overview sidebar wraps UUIDs. Never concatenate the conversation column.
@@ -167,6 +167,50 @@ export class Transcript {
   }
 }
 
+// Apply only to legacy pages with timed headings. Leave the original file
+// and byte offsets intact. Do not merge distinct tool calls or numeric output.
+export function compactHistory(text: string) {
+  if (!/\[(?:Collapse|Expand) Ctrl\+O\]/i.test(text)) return text;
+  const out: string[] = [];
+  let headingIndex = -1,
+    last = -1;
+  for (const raw of text.split("\n")) {
+    const line = stableHeading(raw);
+    if (line !== raw) {
+      const previous = out[headingIndex];
+      if (
+        previous &&
+        (line.startsWith(previous) || previous.startsWith(line))
+      ) {
+        if (line.length > previous.length) out[headingIndex] = line;
+        continue;
+      }
+      headingIndex = out.length;
+      last = -1;
+    } else if (/^\s*(?:[▸▾✦┃❖]|⊘ |\[20\d\d-)/.test(line)) {
+      headingIndex = -1;
+      last = -1;
+    } else if (headingIndex >= 0 && line.trim()) {
+      if (last >= 0 && streamingExtension(out[last], line)) {
+        out[last] = line;
+        continue;
+      }
+      last = out.length;
+    }
+    if (!line && !out.at(-1)) continue;
+    out.push(line);
+  }
+  return out.join("\n");
+}
+function streamingExtension(prev: string, next: string) {
+  return (
+    /^ {3,}\S/.test(prev) &&
+    (prev.trim().length >= 6 || /\p{Script=Han}{3}/u.test(prev)) &&
+    next.length > prev.length &&
+    next.startsWith(prev)
+  );
+}
+
 // Read one bounded UTF-8 page. Offsets point to byte boundaries, even in CJK output.
 export async function historyPage(dir: string, id: string, offset: number) {
   const { open } = await import("node:fs/promises");
@@ -180,7 +224,7 @@ export async function historyPage(dir: string, id: string, offset: number) {
     let end = Math.min(buffer.length - 1, bytesRead);
     while (end < bytesRead && end > 0 && (buffer[end] & 192) === 128) end--;
     return {
-      text: buffer.toString("utf8", 0, end),
+      text: compactHistory(buffer.toString("utf8", 0, end)),
       next: offset + end < size && end ? offset + end : null,
     };
   } finally {
@@ -204,14 +248,27 @@ export class ScreenRecorder {
         ?.translateToString(true, 0, this.edge) ?? "";
     if (/^\s*(?:★\s*公告\s*[｜|]|[⠀-⣿]\s*Running(?:…|\.\.\.))/.test(line))
       return "";
-    return this.edge ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd() : line;
+    return stableHeading(
+      this.edge ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd() : line,
+    );
+  }
+  private partial?: {
+    row: string;
+    index: number;
+    buffer: string;
+    following: string[];
+  };
+  private flushPartial() {
+    if (this.partial)
+      this.log.rows([this.partial.row, ...this.partial.following]);
+    this.partial = undefined;
   }
   private overflow: string[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private finished = false;
   constructor(
     private term: Terminal,
-    private log: Transcript,
+    private log: Pick<Transcript, "rows">,
     private record: (fn: () => void) => void,
   ) {
     const beforeClear = () => {
@@ -267,7 +324,10 @@ export class ScreenRecorder {
     });
   }
   private drain() {
-    if (this.overflow.length) this.log.rows(this.overflow.splice(0));
+    if (this.overflow.length) {
+      this.flushPartial();
+      this.log.rows(this.overflow.splice(0));
+    }
   }
   capture() {
     if (this.finished) return;
@@ -305,8 +365,10 @@ export class ScreenRecorder {
       for (const line of this.previous[b.type])
         remaining.set(line, (remaining.get(line) ?? 0) + 1);
       const added: string[] = [];
+      let lastIndex = -1,
+        position = -1;
       let gap = false;
-      for (const row of rows) {
+      for (const [index, row] of rows.entries()) {
         if (!row.trim()) {
           gap = added.length > 0;
           continue;
@@ -318,15 +380,40 @@ export class ScreenRecorder {
         }
         if (gap) added.push("");
         added.push(row);
+        if (/^ {3,}[\p{L}"'“(]/u.test(row)) {
+          lastIndex = index;
+          position = added.length - 1;
+        }
         gap = false;
       }
       this.previous[b.type] = rows;
+      if (!added.length) return;
+      const partial = this.partial;
+      // Coalesce only replacements of the same indented line inside a live
+      // expanded block. Preserve two identical lines visible simultaneously.
+      if (
+        partial &&
+        partial.buffer === b.type &&
+        !rows.includes(partial.row) &&
+        streamingExtension(partial.row, rows[partial.index] ?? "") &&
+        added[0] === rows[partial.index]
+      ) {
+        partial.row = added.shift()!;
+        if (!added.length) return;
+        position--;
+      }
+      this.flushPartial();
+      if (position >= 0 && raw.some((l) => /\[Collapse Ctrl\+O\]/i.test(l))) {
+        const [row, ...following] = added.splice(position);
+        this.partial = { row, index: lastIndex, buffer: b.type, following };
+      }
       if (added.length) this.log.rows(added);
     });
   }
   finish() {
     clearTimeout(this.timer);
     this.capture();
+    this.record(() => this.flushPartial());
     this.finished = true;
   }
 }

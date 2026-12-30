@@ -1804,7 +1804,7 @@ test("连接测试区分字段、网络和容器故障，错误消息不回显�
 });
 test(
   "SSH 真实握手、指纹锁定、模拟 Docker、远程结果与独立进程退出核验",
-  { skip: process.platform !== "linux", timeout: 50000 },
+  { skip: process.platform !== "linux", timeout: 80000 },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "ak-ssh 'dir-"));
     const key = generateKeyPairSync("rsa", {
@@ -2030,6 +2030,69 @@ exec cat
           await sleep(100);
       }
       assert.ok(!existsSync(privateDir));
+      // #139: crash, the next failed Docker launch, then a clean review.
+      const notices: string[] = [];
+      const reviewAgent = () =>
+        new Agent(
+          metadata("review", 139, "入站审查", "/tmp/ak-review-" + uid()),
+          (m) => {
+            if (m.diagnostic) notices.push(m.diagnostic);
+          },
+        );
+      const crashed = reviewAgent();
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/bin/bash
+printf '正在审查\\r\\n'
+sleep 1
+printf 'pan'
+sleep .1
+printf 'ic: private-value\\r\\n'
+exit 101
+`,
+      );
+      await crashed.connect("codeagent", r);
+      assert.ok(await crashed.waitForExit(10000));
+      assert.match(notices.join(" "), /panic.*运行阶段.*退出码 101/);
+      assert.doesNotMatch(notices.join(" "), /private-value/);
+      assert.ok(!existsSync(crashed.meta.cwd));
+      const denied = reviewAgent();
+      mkdirSync(denied.meta.cwd);
+      try {
+        await assert.rejects(
+          denied.connect("codeagent", r),
+          /未收到 PID 标记.*审查目录创建失败.*退出码 2/,
+        );
+      } finally {
+        rmSync(denied.meta.cwd, { recursive: true });
+      }
+      const clean = reviewAgent();
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/bin/bash
+printf '│ > Anything I can assist you with?\\r\\n│ Default (Cycle shift+tab) | Test | Agent: Standard'
+IFS= read -r -d $'\\r' payload || exit 7
+printf '\\033[2J\\033[H审查完成\\r\\n❖ Worked for 1s\\r\\n│ > Anything I can assist you with?\\r\\n│ Default (Cycle shift+tab) | Test | Agent: Standard'
+IFS= read -r -n 1 key
+[[ "$key" == $'\\004' ]] || exit 8
+printf '\\033[?1049l\\033[2Jteardown'
+echo ok > "$FIXTURE/graceful"
+`,
+      );
+      try {
+        await clean.connect("codeagent", r);
+        await clean.submit("check", AbortSignal.timeout(6000));
+        for (let j = 0; j < 50 && clean.state.phase !== "done"; j++)
+          await sleep(100);
+        assert.equal(clean.state.phase, "done");
+      } finally {
+        clean.stop();
+      }
+      assert.ok(await clean.waitForExit(10000));
+      assert.ok(existsSync(join(dir, "graceful")));
+      assert.match(clean.history, /审查完成/);
+      assert.doesNotMatch(clean.history, /teardown|1049l|�/);
+      assert.ok(!existsSync(clean.meta.cwd));
       const manual = new Agent(
         metadata("manual", 0, "auto replies", dir),
         () => {},
@@ -2874,3 +2937,82 @@ test(
     }
   },
 );
+
+import { compactHistory } from "./history";
+import { terminalFailure, panicSignature } from "./remote";
+test("远程错误分类仅保留固定诊断，启动或退出时不回显原始内容", () => {
+  for (const [raw, expected] of [
+    ["no space left on device", "空间"],
+    ["No such container", "未找到容器"],
+    ["cannot allocate memory", "资源不足"],
+    ["input device is not a tty", "终端分配"],
+    ["codeagent: command not found", "PATH"],
+  ]) {
+    const msg = terminalFailure(raw + " private-value", 125).message;
+    assert.ok(msg.includes(expected));
+    assert.doesNotMatch(msg, /private-value/);
+  }
+  assert.ok(panicSignature("thread 'main' panicked at test.rs"));
+  assert.ok(!panicSignature("请检查 panic: 测试"));
+});
+test("#140 重绘计时和展开状态不重复累计，同屏两次工具调用独立保留", () => {
+  const a = new Activity();
+  const frames = Array.from(
+    { length: 111 },
+    (_, i) =>
+      "   ▾ Thought: 示例检查     " +
+      (i / 10).toFixed(1) +
+      "s …  [Collapse Ctrl+O]",
+  );
+  for (const [i, h] of frames.entries())
+    a.capture(
+      [h, "   示例检查正文", "   ▸ Bash (sleep 1)", "   ▸ Bash (sleep 1)"],
+      true,
+      i,
+    );
+  a.capture([frames[0]], true);
+  a.capture([frames[1], "   ▸ Bash (sleep 1)", "   ▸ Bash (sleep 1)"], true);
+  assert.equal(a.actions.length, 3);
+  const state = new Agent(metadata("worker", 1, "demo", "."), () => {}).state;
+  Object.assign(state, { actions: a.actions, latest: a.latest });
+  assert.doesNotMatch(progressReport("60 秒", state, 3, true), /示例检查/);
+  const page = compactHistory(
+    [
+      frames[0],
+      "   正在检查当前阶段",
+      frames[1],
+      "   正在检查当前阶段的结果",
+      ...frames.slice(2),
+      "   ▸ Bash (sleep 1)",
+      "   ▸ Bash (sleep 1)",
+    ].join("\n"),
+  );
+  assert.equal(page.match(/示例检查/g)?.length, 1);
+  assert.equal(page.match(/正在检查/g)?.length, 1);
+  assert.equal(page.match(/Bash/g)?.length, 2);
+});
+
+test("新归档合并同一屏幕行的持续写入，保留独立的相同输出", async () => {
+  const t = new Terminal({ allowProposedApi: true, cols: 96, rows: 7 });
+  const rows: string[] = [];
+  const recorder = new ScreenRecorder(
+    t,
+    { rows: (v: string[]) => rows.push(...v) },
+    (fn) => fn(),
+  );
+  for (let i = 0; i <= 9; i++) {
+    const frame =
+      "\x1b[H\x1b[2J   ▾ Thought: 测试    0." +
+      i +
+      "s …  [Collapse Ctrl+O]\r\n   这是测试行" +
+      "文".repeat(i) +
+      "\r\n42\r\n42";
+    await new Promise<void>((r) => t.write(frame, r));
+    recorder.capture();
+  }
+  recorder.finish();
+  t.dispose();
+  assert.equal(rows.filter((l) => l.includes("测试行")).length, 1);
+  assert.ok(rows.includes("   这是测试行" + "文".repeat(9)));
+  assert.equal(rows.filter((l) => l === "42").length, 2);
+});

@@ -14,6 +14,7 @@ import { createInterface } from "node:readline";
 import { spawn } from "node-pty";
 import { command, agentEnv } from "./codeagent";
 import {
+  reviewDisplay,
   editorText,
   injectedDraft,
   identify,
@@ -24,6 +25,7 @@ import {
 
 async function start() {
   let boot = "";
+  process.stdin.setEncoding("utf8");
   for await (const data of process.stdin) boot += data;
   const meta: Meta & { entry: string; remote?: Remote } = JSON.parse(boot);
   const term = new Terminal({
@@ -36,6 +38,11 @@ async function start() {
     ? undefined
     : await command(meta.entry, meta.role, undefined, meta.resume);
   const env = { ...agentEnv(), TERM: "xterm-256color" };
+  const linuxReview = !!meta.remote && meta.role === "review";
+  const diagnostics: { message: string; fatal?: boolean }[] = [];
+  let report = (message: string, fatal?: boolean) => {
+    diagnostics.push({ message, fatal });
+  };
   const p = meta.remote
     ? await remoteTerminal(
         meta.remote,
@@ -43,6 +50,7 @@ async function start() {
         meta.id,
         meta.role,
         meta.resume,
+        (message, fatal) => report(message, fatal),
       )
     : spawn(cmd!.file, cmd!.args, {
         cwd: meta.cwd,
@@ -295,9 +303,24 @@ async function start() {
     }
     info = next;
   }
+  let frozen = false;
   function status() {
-    refresh();
-    checkStartup();
+    if (!frozen) {
+      refresh();
+      checkStartup();
+    }
+    // Render complete, fixed-grid review frames. Never attach a second parser
+    // mid-escape sequence or replay the CLI's alternate-screen teardown.
+    if (linuxReview && !frozen) {
+      const lines = screen();
+      if (lines.some((l) => l.trim())) {
+        const frame = reviewDisplay(lines);
+        if (frame !== history) {
+          history = frame;
+          send({ data: frame, replace: true });
+        }
+      }
+    }
     send({
       status: {
         ...info,
@@ -334,6 +357,13 @@ async function start() {
     stopping = true;
     clearTimeout(secondEsc);
     try {
+      if (linuxReview) {
+        frozen = true;
+        if (info.phase === "done" && "gracefulExit" in p && p.gracefulExit()) {
+          change("审查判定已完成，已请求 CLI 正常退出");
+          return;
+        }
+      }
       p.kill();
     } catch {
       send({ error: "停止进程失败，尚未确认退出" });
@@ -377,11 +407,26 @@ async function start() {
     verifying = false;
     stopping = false;
   }
+  report = (message, fatal) => {
+    if (!conn) {
+      diagnostics.push({ message, fatal });
+      return;
+    }
+    change(message);
+    if (linuxReview && fatal) {
+      frozen = true;
+      send({ error: "Linux 审查终端异常退出", diagnostic: message });
+    } else send({ diagnostic: message });
+  };
   p.onExit((result: unknown) => {
     if (meta.remote) finish(result === true);
     else void verifyLocal();
   });
   p.onData((data) => {
+    if (linuxReview) {
+      if (!frozen) term.write(data, () => (dirty = true));
+      return;
+    }
     history = (history + data).slice(-2000000);
     term.write(data, () => (dirty = true));
     send({ data });
@@ -530,7 +575,7 @@ async function start() {
           last = started,
           previousDraft = "";
         const confirm = () => {
-          if (stopping || finished) return;
+          if (stopping || finished || frozen) return;
           refresh();
           if (info.phase === "running" || info.phase === "done") {
             pending = busy = false;
@@ -620,8 +665,12 @@ async function start() {
           conn?.destroy();
           conn = socket;
           lease = Date.now();
+          const before = history;
           status();
-          send({ data: history });
+          if (!linuxReview || history === before)
+            send({ data: history, replace: linuxReview });
+          for (const { message, fatal } of diagnostics.splice(0))
+            report(message, fatal);
           return;
         }
         if (conn === socket) input(m);

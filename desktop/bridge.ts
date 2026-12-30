@@ -747,12 +747,21 @@ export class Bridge {
       );
     const timer = AbortSignal.any([signal, AbortSignal.timeout(5 * 60 * 1000)]);
     timer.throwIfAborted();
-    const a = await this.sys.start(
-      "review",
-      n,
-      dir === "in" ? "入站审查" : "回帖审查",
-      folder,
-    );
+    let a: Agent;
+    try {
+      a = await this.sys.start(
+        "review",
+        n,
+        dir === "in" ? "入站审查" : "回帖审查",
+        folder,
+      );
+    } catch (e) {
+      if (this.sys.files)
+        throw new ReviewSubmissionFailure(
+          "Linux 审查终端启动失败，请查看桌面活动记录",
+        );
+      throw e;
+    }
     const cancel = () => {
       if (signal.reason instanceof Closed) this.closingReview = a;
       a.stop();
@@ -778,9 +787,26 @@ export class Bridge {
         if (a.state.phase === "done")
           return decision(a.screen, nonce, dir, text);
       }
+    } catch (e) {
+      if (
+        this.sys.files &&
+        !timer.aborted &&
+        (a.closed || a.error === "Linux 审查终端异常退出")
+      )
+        throw new ReviewSubmissionFailure(
+          "Linux 审查终端在取得判定前退出，请查看桌面活动记录",
+        );
+      throw e;
     } finally {
       signal.removeEventListener("abort", cancel);
       cancel();
+      if (this.sys.files && !signal.aborted) {
+        // Do not race the old PTY's cleanup with the next review or worker.
+        if (!(await a.waitForExit(60000)))
+          this.sys.log(
+            "#" + n + " Linux 审查退出未确认，请检查容器进程和 SSH 连接",
+          );
+      }
     }
   }
   private async debugAttachment(

@@ -248,6 +248,7 @@ function attach(meta: Meta) {
       warned = true;
       log(meta.title + " 历史写入失败，请检查本地磁盘与权限");
     }
+    if (m.diagnostic) log(meta.title + " · " + m.diagnostic);
     if (m.exit && meta.role !== "review") historyRevision++;
     const w = windows.get(meta.id);
     if (w && !w.isDestroyed()) w.webContents.send("frame", m);
@@ -335,7 +336,12 @@ function system(p: Profile): System {
       } catch (e) {
         a.stop();
         agents.delete(a.meta.id);
-        logFor("启动失败 " + String(e));
+        logFor(
+          (issue ? "#" + issue + " " : "") +
+            (role === "review" ? title + " · " : "") +
+            "启动失败 · " +
+            (e instanceof Error ? e.message : String(e)),
+        );
         throw e;
       }
     },
@@ -774,6 +780,7 @@ function setup() {
       return {
         status: a.publicInfo(),
         data: a.history,
+        serial: a.frameSerial,
       };
     if (
       op === "input" &&

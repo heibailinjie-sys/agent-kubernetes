@@ -355,12 +355,59 @@ export function processScript(pid: number, start: string, stop: boolean) {
   ].join("\n");
 }
 
+// Only send fixed classifications across the terminal boundary. A Docker PTY
+// may merge stderr into stdout; neither stream is safe to put in activity logs.
+export function terminalFailure(output: string, code?: number) {
+  const suffix = Number.isInteger(code) ? "（退出码 " + code + "）" : "";
+  if (/ak-proc-unavailable|\/proc\/\d+\/stat:/.test(output))
+    return Error(
+      "读取容器 PID 或进程启动时间失败" +
+        suffix +
+        "，请检查 /proc 挂载与访问权限。",
+    );
+  if (/mkdir:.*ak-review-/i.test(output))
+    return Error(
+      "审查目录创建失败" + suffix + "，请检查容器 /tmp 权限、空间及 inode。",
+    );
+  if (/no space left on device|disk quota exceeded/i.test(output))
+    return Error("容器空间或配额不足" + suffix + "，请检查磁盘及 inode。");
+  if (
+    /resource temporarily unavailable|cannot allocate memory|unable to start container process.*fork/i.test(
+      output,
+    )
+  )
+    return Error(
+      "容器进程或内存资源不足" + suffix + "，请检查进程数和内存限制。",
+    );
+  if (
+    /(?:command not found.*codeagent|codeagent: (?:command )?not found|exec: codeagent:)/i.test(
+      output,
+    )
+  )
+    return Error("容器找不到 CodeAgent" + suffix + "，请检查登录环境的 PATH。");
+  if (
+    /(?:not a tty|not a terminal|pseudo-terminal allocation|input device is not a tty)/i.test(
+      output,
+    )
+  )
+    return Error(
+      "容器终端分配失败" + suffix + "，请检查 SSH PTY 及容器终端支持。",
+    );
+  return containerFailure(output, code);
+}
+export function panicSignature(output: string) {
+  return /(?:^|[\r\n])\s*(?:panic:|fatal error:|thread '[^'\r\n]{1,120}' panicked at |panic\([^)\n]{1,60}\):)/im.test(
+    output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""),
+  );
+}
+
 export async function remoteTerminal(
   r: Remote,
   cwd: string,
   id: string,
   role: Role,
   resume?: string,
+  diagnostic: (message: string, fatal?: boolean) => void = () => {},
 ) {
   const args = sessionArgs(role, resume);
   if (!/^[a-f0-9]{32}$/.test(id)) throw Error("无效会话标识");
@@ -370,12 +417,13 @@ export async function remoteTerminal(
   const ssh = await connect(r);
   const marker = "AK-" + id + ":";
   const script =
+    "type -P codeagent >/dev/null || { echo 'codeagent: command not found' >&2; exit 127; }; " +
     (review
       ? "umask 077; mkdir -m 700 -- " + quote(cwd) + " || exit 2; "
       : "") +
     "cd -- " +
     quote(cwd) +
-    " || exit 2; s=$(cat /proc/$$/stat) || exit 2; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); printf '\\n" +
+    " || exit 2; s=$(cat /proc/$$/stat) || { echo ak-proc-unavailable >&2; exit 2; }; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); [[ $tick =~ ^[0-9]+$ ]] || { echo ak-proc-unavailable >&2; exit 2; }; printf '\\n" +
     marker +
     '%s:%s\\n\' "$$" "$tick"; exec ' +
     ["codeagent", ...args].join(" ");
@@ -384,13 +432,19 @@ export async function remoteTerminal(
     closed = false,
     stopping = false,
     verifying = false;
-  let exit: (confirmed: boolean) => void = () => {},
+  let exitResult: boolean | undefined,
+    panic = false,
+    tail = "",
+    errTail = "";
+  let exit: (confirmed: boolean) => void = (ok) => {
+      exitResult = ok;
+    },
     data: (s: string) => void = (chunk) => {
       initial += chunk;
     };
   let ch: ClientChannel;
   const verify = async () => {
-    if (verifying || !pid) return;
+    if (verifying || exitResult !== undefined || !pid) return;
     verifying = true;
     let confirmed = false;
     try {
@@ -410,53 +464,143 @@ export async function remoteTerminal(
                   " 2>/dev/null || true; fi\n" +
                   'echo "$status"'
               : check,
+            review ? "/tmp" : "",
           );
           if (state.trim() === "gone") {
             confirmed = true;
             break;
           }
-        } catch {}
+        } catch (e) {
+          if (i === 1)
+            diagnostic(
+              "退出核验命令失败，请检查 SSH、Docker 和 /proc 访问权限",
+            );
+        }
         await sleep(300);
       }
     } finally {
+      closed = true;
+      exitResult = confirmed;
       ssh.end();
+      if (!confirmed) diagnostic("PID 与启动时间核验未能确认远程进程退出");
       exit(confirmed);
     }
   };
   let initial = "";
   try {
     await new Promise<void>((resolve, reject) => {
-      const fail = () => {
-        clearTimeout(timer);
+      const began = Date.now();
+      let code: number | undefined,
+        signal = "",
+        stderr = "";
+      function observe(chunk: string, isError = false) {
+        if (!review || panic) return;
+        const combined = (isError ? errTail : tail) + chunk;
+        if (isError) errTail = combined.slice(-256);
+        else tail = combined.slice(-256);
+        if (panicSignature(combined)) {
+          panic = true;
+          diagnostic(
+            "检测到 CodeAgent panic 或致命错误标记（" +
+              (stopping ? "退出阶段" : "运行阶段") +
+              "）",
+            !stopping,
+          );
+        }
+      }
+      const ended = (reason: string) => {
+        if (closed) return;
         closed = true;
-        reject(Error("远程终端启动失败"));
+        clearTimeout(timer);
+        const elapsed = Math.round((Date.now() - began) / 100) / 10 + " 秒";
+        if (!pid) {
+          const detail = terminalFailure(initial + "\n" + stderr, code);
+          reject(
+            Error(
+              "远程终端启动失败 · " +
+                reason +
+                " · 未收到 PID 标记 · " +
+                elapsed +
+                " · " +
+                detail.message,
+            ),
+          );
+          return;
+        }
+        if (
+          !stopping ||
+          panic ||
+          (code !== undefined && code !== 0 && code !== 143)
+        ) {
+          diagnostic(
+            "远程终端" +
+              (stopping ? "退出" : "提前结束") +
+              " · " +
+              reason +
+              " · " +
+              elapsed +
+              (code === undefined ? "" : " · 退出码 " + code) +
+              (signal ? " · " + signal : "") +
+              (code === 127 ? " · 请核对容器 CodeAgent 的 PATH" : ""),
+            !stopping,
+          );
+        }
         void verify();
       };
-      const timer = setTimeout(fail, 12000);
-      ssh.once("close", fail);
+      const timer = setTimeout(() => ended("等待 Docker PTY 超时"), 12000);
+      ssh.once("error", (e) => ended(sshFailure(e).message));
+      ssh.once("close", () => ended("SSH 连接关闭"));
       ssh.exec(
-        docker(r, script, true, review ? "" : cwd),
+        docker(r, script, true, review ? "/tmp" : cwd),
         { pty: { term: "xterm-256color", cols: 142, rows: 42 } },
         (err, stream) => {
-          if (err || closed) return fail();
+          if (err) return ended("SSH 拒绝打开 PTY 或执行通道");
+          if (closed) {
+            stream.destroy();
+            return;
+          }
           ch = stream;
-          ch.stderr.resume();
-          ch.on("error", fail).once("close", fail);
+          ch.stderr.setEncoding("utf8");
+          ch.stderr.on("data", (s: string) => {
+            if (!pid) stderr = (stderr + s).slice(-8192);
+            else observe(s, true);
+          });
+          ch.stderr.on("error", () => ended("SSH 标准错误通道异常"));
+          ch.on("error", () => ended("SSH PTY 通道异常"));
+          ch.on("exit", (status: number | null, sig?: string) => {
+            if (typeof status === "number") code = status;
+            if (
+              sig &&
+              /^(?:SIG)?(?:ABRT|SEGV|KILL|TERM|HUP|INT|PIPE|BUS|ILL)$/.test(sig)
+            )
+              signal = sig;
+          });
+          ch.once("close", (status?: number) => {
+            if (Number.isInteger(status)) code = status;
+            ended("SSH PTY 关闭");
+          });
           ch.setEncoding("utf8");
           ch.on("data", (s: string) => {
+            if (closed) return;
             if (pid) {
+              observe(s);
               data(s);
               return;
             }
             initial += s;
             const m = new RegExp(marker + "(\\d+):(\\d+)\\r*\\n").exec(initial);
             if (!m) {
-              if (initial.length > 65536) fail();
+              if (initial.length > 65536) ended("启动输出超过 64 KiB");
               return;
             }
             pid = Number(m[1]);
             start = m[2];
+            if (!Number.isSafeInteger(pid) || pid <= 1) {
+              pid = 0;
+              return ended("进程标记无效");
+            }
             initial = initial.slice(m.index + m[0].length);
+            observe(initial);
             clearTimeout(timer);
             resolve();
           });
@@ -470,7 +614,7 @@ export async function remoteTerminal(
   return {
     pid,
     write: (s: string) => {
-      if (!closed) ch.write(s);
+      if (!closed && !stopping && ch.writable) ch.write(s);
     },
     resize: (cols: number, rows: number) => {
       if (!closed) ch.setWindow(rows, cols, 0, 0);
@@ -478,9 +622,23 @@ export async function remoteTerminal(
     onData: (fn: typeof data) => {
       data = fn;
       if (initial) fn(initial);
+      initial = "";
     },
     onExit: (fn: typeof exit) => {
       exit = fn;
+      if (exitResult !== undefined) fn(exitResult);
+    },
+    gracefulExit: () => {
+      if (closed || stopping || !review || !ch.writable) return false;
+      stopping = true;
+      ch.write("\x04");
+      // Keep SSH and both PTYs alive while the TUI restores the terminal.
+      setTimeout(() => {
+        if (closed || verifying) return;
+        diagnostic("审查退出等待 2 秒未结束，转为核对 PID 和启动时间后终止");
+        void verify();
+      }, 2000);
+      return true;
     },
     kill: () => {
       stopping = true;

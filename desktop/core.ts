@@ -552,6 +552,20 @@ export function toolHeader(line: string) {
 // Read only explicit, visible CodeAgent UI blocks in the conversation column.
 const thoughtHeader =
   /^\s*(?:▸\s*)?([▸▾])\s*(?:[✧✦]\s*)?(?:Thought|思考)[:：]\s*(?:(?:Thought|思考)[:：]\s*)?(.*)$/i;
+// Timers may be followed by an animated ellipsis before the key hint.
+// Strip them only on a recognized activity heading, never on command output.
+const activityTail =
+  /\s*(?:(?:\d+(?:\.\d+)?m?s\s*)+)?(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i;
+export function stableHeading(line: string) {
+  if (!thoughtHeader.test(line) || !activityTail.test(line)) return line;
+  return line
+    .replace(activityTail, "")
+    .replace(
+      /^(\s*)[▸▾✦✧\s]+(?:Thought|思考)[:：]\s*(?:(?:Thought|思考)[:：]\s*)?/i,
+      "   ▸ Thought: ",
+    )
+    .trimEnd();
+}
 export function visibleActivity(lines: string[]) {
   const start = lines.findLastIndex((l) => thoughtHeader.test(l));
   if (start < 0) return;
@@ -560,12 +574,7 @@ export function visibleActivity(lines: string[]) {
 function thoughtAt(lines: string[], start: number) {
   const [, arrow, title] = lines[start].match(thoughtHeader)!;
   const expanded = arrow === "▾" || /\[Collapse Ctrl\+O\]/i.test(title);
-  const head = title
-    .replace(
-      /\s*(?:(?:\d+(?:\.\d+)?m?s\s*)+)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i,
-      "",
-    )
-    .trim();
+  const head = title.replace(activityTail, "").trim();
   const tail: string[] = [];
   const unindented = /^(?:▸\s*)?▾/.test(lines[start]);
   if (expanded) {
@@ -638,7 +647,12 @@ export class Activity {
     // same frame remain distinct, and streaming the same block updates in place.
     if (events.length) {
       const prev = this.visible;
-      let overlap = Math.min(prev.length, events.length);
+      // A partial paint may temporarily hide the last few events before
+      // restoring them. Keep the known suffix until a new event appears.
+      const partial =
+        events.length < prev.length &&
+        events.every((e, i) => e.key === prev[i].key);
+      let overlap = partial ? 0 : Math.min(prev.length, events.length);
       while (
         overlap &&
         !prev.slice(-overlap).every(({ key }, i) => {
@@ -652,8 +666,11 @@ export class Activity {
       )
         overlap--;
       this.visible = events.map((event, i) => {
-        const matched =
-          i < overlap ? prev[prev.length - overlap + i] : undefined;
+        const matched = partial
+          ? prev[i]
+          : i < overlap
+            ? prev[prev.length - overlap + i]
+            : undefined;
         const seq = matched?.seq ?? ++this.seq;
         const old = matched && this.actions.find((a) => a.seq === seq);
         if (!matched)
@@ -679,6 +696,7 @@ export class Activity {
         }
         return { key: event.key, seq };
       });
+      if (partial) this.visible.push(...prev.slice(events.length));
       this.actions = this.actions.slice(-100);
     }
     if (!allowThought) return false;
@@ -708,7 +726,12 @@ export function progressReport(
 ) {
   const age = (at: number) =>
     Math.max(0, Math.floor((now - at) / 1000)) + " 秒前";
-  const latest = includeThought ? state.latest : undefined;
+  const latest =
+    includeThought &&
+    state.latest &&
+    (state.latest.seq === undefined || state.latest.seq > after)
+      ? state.latest
+      : undefined;
   const rows = (state.actions || []).filter(
     (a) => a.seq > after && (!a.thought || includeThought),
   );
@@ -816,4 +839,21 @@ export function reviewGroups(items: Meta[]) {
     groups.set(key, group);
   }
   return groups;
+}
+
+// Input consists only of rendered xterm rows, never raw PTY bytes.
+export function reviewDisplay(lines: string[]) {
+  return (
+    "\x1b[?25l\x1b[2J\x1b[H" +
+    lines
+      .map((line, i) =>
+        line
+          ? "\x1b[" +
+            (i + 1) +
+            ";1H" +
+            line.replace(/[\x00-\x1f\x7f-\x9f]/g, "")
+          : "",
+      )
+      .join("")
+  );
 }

@@ -993,6 +993,11 @@ async function terminalWindow() {
   function receive(m: any) {
     if (m.data) term.write(m.data);
     if (m.status) render(m.status);
+    if (m.diagnostic && state)
+      render({
+        ...state,
+        changes: [m.diagnostic, ...state.changes].slice(0, 40),
+      });
     if (m.error) toast(m.error);
     if (m.exit) render({ ...state, closed: true });
   }
@@ -1020,7 +1025,7 @@ async function terminalWindow() {
   term.resize(initial.status.cols, initial.status.rows);
   receive(initial);
   buffering = false;
-  for (const m of early) if (!m.data) receive(m);
+  for (const m of early) if (!m.data || m.serial > initial.serial) receive(m);
   term.onData((text: string) => {
     if (state.manual && !state.closed) key(text);
   });

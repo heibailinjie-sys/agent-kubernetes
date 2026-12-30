@@ -40,6 +40,7 @@ export class InputReadyTimeout extends Error {}
 export class Agent {
   socket?: Socket;
   history = "";
+  frameSerial = 0;
   reviewAttempts?: number;
   screen = "";
   private captures = new Map<string, (frame: Frame) => void>();
@@ -117,6 +118,7 @@ export class Agent {
       });
       child.stdin!.on("error", () => {});
       child.stdin!.end(JSON.stringify({ ...this.meta, entry, remote }));
+      child.stderr!.setEncoding("utf8");
       child.stderr!.on("data", (data) => {
         if (failure.length < 2048)
           failure += String(data).slice(0, 2048 - failure.length);
@@ -164,7 +166,12 @@ export class Agent {
           }
           if (m.status) this.state = m.status;
           if (m.screen) this.screen = m.screen;
-          if (m.data) this.history = (this.history + m.data).slice(-2000000);
+          if (m.data) {
+            m.serial = ++this.frameSerial;
+            this.history = m.replace
+              ? m.data
+              : (this.history + m.data).slice(-2000000);
+          }
           if (m.error) {
             this.error = m.error;
             if (
@@ -198,6 +205,12 @@ export class Agent {
   send(m: any) {
     if (this.closed || !this.socket?.writable) throw Error("终端已关闭");
     this.socket.write(JSON.stringify(m) + "\n");
+  }
+  async waitForExit(ms: number) {
+    const until = Date.now() + ms;
+    while (!this.closed && this.socket?.writable && Date.now() < until)
+      await sleep(100);
+    return !!this.confirmedAt;
   }
   stop() {
     if (!this.closed && this.socket?.writable) this.send({ op: "stop" });
@@ -265,7 +278,7 @@ export class Agent {
     const until = Date.now() + 30000;
     while (Date.now() < until) {
       signal.throwIfAborted();
-      if (this.closed) throw Error("终端提前退出");
+      if (this.closed || this.error) throw Error("终端提前退出");
       if (this.state.ready && this.state.phase === "idle") {
         this.send({ op: "dispatch", text });
         return;
