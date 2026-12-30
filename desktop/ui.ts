@@ -49,6 +49,10 @@ function toast(msg: string) {
 window.onunhandledrejection = (e) =>
   toast(e.reason.message || String(e.reason));
 const req = desk.request;
+// Earlier archives used both the profile tag and the routed Issue title.
+function sessionTitle(title: string) {
+  return title.replace(/^(\[[\w.-]+\])(\s+#\d+\s*·\s*)\1\s*/, "$1$2");
+}
 const roleName = (role: string) =>
   (({ manual: "手动会话", worker: "Issue 执行", review: "独立审查" }) as any)[
     role
@@ -93,7 +97,7 @@ function home() {
   <div id="targets"></div>
   <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
  <input class="push" id="historySearch" placeholder="搜索会话、Issue 或目录" aria-label="搜索会话"><div class="tabs"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="history">历史会话</button></div></div>
- <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>时长</span><span></span></div><div id="rows"></div><nav class="row" id="pager" aria-label="会话分页" hidden><button id="prevPage">上一页</button><span id="pageInfo" aria-live="polite"></span><button id="nextPage">下一页</button></nav></section>
+ <section class="panel sessions"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span class="session-model">模型</span><span>时长</span><span></span></div><div id="rows"></div><nav class="row" id="pager" aria-label="会话分页" hidden><button id="prevPage">上一页</button><span id="pageInfo" aria-live="polite"></span><button id="nextPage">下一页</button></nav></section>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
   let records: any[] = [],
     seenRevision = -1;
@@ -374,7 +378,7 @@ function home() {
           ? active.filter(inProgress)
           : [...active, ...past]
     ).filter((a: any) =>
-      [a.title, a.cwd, a.repo, a.session]
+      [a.title, sessionTitle(a.title), a.cwd, a.repo, a.session]
         .join(" ")
         .toLowerCase()
         .includes(query),
@@ -387,10 +391,15 @@ function home() {
       `第 ${page} / ${total} 页 · 共 ${rows.length} 条`;
     (el("prevPage") as HTMLButtonElement).disabled = page === 1;
     (el("nextPage") as HTMLButtonElement).disabled = page === total;
+    const visible = rows.slice((page - 1) * pageSize, page * pageSize);
+    el("rows").parentElement!.classList.toggle(
+      "no-model",
+      !visible.some((a: any) => a.model),
+    );
     const html =
-      rows
-        .slice((page - 1) * pageSize, page * pageSize)
+      visible
         .map((a: any) => {
+          const name = sessionTitle(a.title);
           const secs = Math.floor(((a.ended ?? Date.now()) - a.created) / 1000);
           const duration = [
             Math.floor(secs / 3600),
@@ -413,9 +422,9 @@ function home() {
               : "PID " + a.pid + " · " + (a.manual ? "人工控制" : "程序控制");
           return `<div class="item ${a.phase === "running" ? "busy" : ""}">
             <button ${action} class="row slim session-link"><span class="sq">${icon("terminal")}</span>
-            <span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>${esc(subtitle)}</small></span></button>
+            <span class="slim"><b class="session-name" title="${esc(name)}">${esc(name)}</b><small>${esc(subtitle)}${a.model ? `<span class="inline-model"> · ${esc(a.model)}</span>` : ""}</small></span></button>
             <span>${roleName(a.role)}</span><span>${a.placeholder && reviews ? "" : badge(a)}${reviews}</span>
-            <span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${a.placeholder ? "" : icon("arrow")}</div>`;
+            <span class="session-model" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${a.placeholder ? "" : icon("arrow")}</div>`;
         })
         .join("") ||
       `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "history" ? "暂无匹配的历史会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
@@ -936,7 +945,7 @@ async function terminalWindow() {
   };
   function render(s: any) {
     state = s;
-    el("title").textContent = s.title;
+    el("title").textContent = sessionTitle(s.title);
     el("pid").textContent = roleName(s.role) + "  ·  PID " + s.pid;
     el("model").textContent = s.model || "CodeAgent";
     el("phase").innerHTML = badge(s);
@@ -1197,7 +1206,7 @@ async function historyWindow() {
   button("next").onclick = () => show(page + 1);
   try {
     const h = await req("archiveInfo");
-    el("title").textContent = h.title;
+    el("title").textContent = sessionTitle(h.title);
     el("pid").textContent =
       roleName(h.role) + " · " + (h.confirmed ? "已退出" : "退出未确认");
     el("time").textContent =

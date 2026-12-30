@@ -1044,7 +1044,7 @@ for (const simple of [false, true])
   buf+=x;
   if(!buf.endsWith("\\r"))return;
   if(!esc)draw(" Running… (1s)\\r\\n Interrupt esc");
-  else if(esc===2&&buf.includes(${simple ? '"从暂停处继续"' : '"read README only"'})){
+  else if(esc===2&&buf.includes("read README")&&buf.includes("不得通过检索会话记录")&&buf.includes(${simple ? '"从暂停处继续"' : '"read README only"'})){
    const dir=${simple ? JSON.stringify(dir) : 'JSON.parse(buf.split("新输出目录 ")[1].split("。原项目范围")[0])'};
    require("fs").writeFileSync(dir+"/final.md","corrected");
    draw("❖ Worked for 1s");
@@ -2105,6 +2105,68 @@ exec cat
           writeFileSync(join(dir, "env"), 'export PATH="$FIXTURE:$PATH"\n');
         }
       }
+      // #148: long rolled-back prompt, no visible interruption badge,
+      // /tmp not available to the session. Use the real SSH PTY bridge.
+      const paused = new Agent(
+        metadata("worker", 148, "resume", dir),
+        () => {},
+      );
+      const job = "P30L8X 仅用 Write Read，禁止 Bash，不查历史，已写 stage.txt";
+      paused.setTaskContext(job, "仅离线计数", dir, ["只算首尾值"]);
+      writeFileSync(
+        join(dir, "env"),
+        'export PATH="$FIXTURE:$PATH" HOME="$FIXTURE"\ntest(){ if [[ "$1" == -d && "$2" == /tmp ]]; then return 1; fi; builtin test "$@"; }\n',
+      );
+      writeFileSync(
+        join(dir, "codeagent"),
+        `#!/usr/bin/env node
+const fs=require("fs"),dir=process.env.FIXTURE;
+if(process.cwd()!==dir||!process.env.TMPDIR.startsWith(fs.realpathSync("/var/tmp")+"/ak-exec-")||
+  process.env.TMP!==process.env.TMPDIR||process.env.TEMP!==process.env.TMPDIR)process.exit(31);
+fs.writeFileSync(dir+"/actual-tmp",process.env.TMPDIR);
+let buf="",turn=0,esc=0,nonce="";
+function draw(status,editor="Anything I can assist you with?"){
+ process.stdout.write("\\x1b[2J\\x1b[H"+status+"\\r\\n│ > "+editor+" │\\r\\n│ Default (Cycle shift+tab) | Test | Agent: Standard");
+}
+draw("ready");
+process.stdin.setEncoding("utf8");
+process.stdin.on("data",s=>{
+ if(s==="\\x1b"){ if(++esc===2)draw("rolled back",nonce);return }
+ if(s.includes("\\x15")){draw("ready");return;}
+ buf+=s;
+ if(!buf.endsWith("\\r"))return;
+ if(!turn++){
+   nonce=buf.match(/AKEND-[a-f0-9]{32}/)[0];
+   draw(" Running…");
+ } else {
+   if(!buf.includes("P30L8X")||!buf.includes("禁止 Bash")||!buf.includes("只算首尾值")||
+       !buf.includes("仅离线计数")||buf.includes(nonce))process.exit(32);
+   draw("❖ Worked for 1s");
+ }
+ buf="";
+});
+`,
+      );
+      try {
+        await paused.connect("codeagent", r);
+        await paused.submit(job, AbortSignal.timeout(6000));
+        for (let i = 0; i < 30 && paused.state.phase !== "running"; i++)
+          await sleep(100);
+        const pid = paused.state.pid;
+        assert.ok(
+          await paused.localControl("pause"),
+          paused.state.changes.join(" | "),
+        );
+        assert.equal(paused.state.phase, "interrupted");
+        assert.ok(await paused.localControl("continue"));
+        assert.equal(paused.state.pid, pid);
+        assert.equal(paused.state.phase, "done");
+      } finally {
+        paused.stop();
+        writeFileSync(join(dir, "env"), 'export PATH="$FIXTURE:$PATH"\n');
+        assert.ok(await paused.waitForExit(10000));
+      }
+      assert.ok(!existsSync(readTranscript(join(dir, "actual-tmp"), "utf8")));
       // #139: crash, the next failed Docker launch, then a clean review.
       const notices: string[] = [];
       const reviewAgent = () =>
@@ -3273,4 +3335,95 @@ test("进度重绘途中缺行不会重发工具，脱敏摘要相同的不同�
   b.capture([first], false);
   b.capture([second], false);
   assert.equal(b.actions.length, 2);
+});
+
+import { returnedDraft, toolPlaceholder } from "./core";
+import { executionTempSetup } from "./remote";
+import { execFileSync } from "node:child_process";
+test("#148 仅清理本轮滚动后缀或已见粘贴标签，不清空其他草稿", () => {
+  const suffix = "AKEND-" + uid(),
+    sent = "原请求 " + suffix;
+  const box = (s: string) => linuxFrame([], "│ > " + s + " │");
+  assert.ok(returnedDraft(box(suffix), sent));
+  assert.ok(!returnedDraft(box("人工改动 " + suffix), sent));
+  assert.ok(!returnedDraft(box("AKEND-" + uid()), sent));
+  assert.ok(!returnedDraft(box("[Pasted text #3]"), sent));
+  assert.ok(returnedDraft(box("[Pasted text #3]"), sent, "[Pasted text #3]"));
+  assert.ok(!returnedDraft(box("[Pasted text #2]"), sent, "[Pasted text #3]"));
+});
+test("#148 恢复仅引用原任务、已接受纠偏及工具线索，不回放终端日志", () => {
+  const w = new Agent(metadata("worker", 148, "job", "."), () => {});
+  w.setTaskContext("task-A 只写 stage.txt", "scope-A", "/run-A", ["fix-A"]);
+  w.state.actions = [
+    { seq: 1, at: 0, detail: "Write · stage.txt" },
+    { seq: 2, at: 1, detail: "Bash · private-output" },
+    { seq: 3, at: 2, detail: "private-output", thought: true },
+  ];
+  const text = w.resumeText();
+  for (const key of [
+    "task-A",
+    "scope-A",
+    "/run-A",
+    "fix-A",
+    "Write stage.txt",
+    "不证明成功",
+    "不得通过检索",
+  ])
+    assert.ok(text.includes(key));
+  assert.doesNotMatch(text, /private-output/);
+  assert.doesNotMatch(JSON.stringify(w.publicInfo()), /scope-A|task-A|fix-A/);
+});
+test(
+  "#146 执行临时目录只在缺失时创建，现有文件和链接保持不变",
+  { skip: process.platform !== "linux" },
+  () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-exec-temp-"));
+    try {
+      const path = join(dir, "tmp");
+      const script = executionTempSetup
+        .replaceAll("/tmp", path)
+        .replace("$EUID", "0");
+      const run = () =>
+        execFileSync("/bin/bash", ["-c", script], { stdio: "pipe" });
+      run();
+      assert.equal(statSync(path).mode & 0o7777, 0o1777);
+      rmSync(path, { recursive: true });
+      mkdirSync(path, { mode: 0o700 });
+      run();
+      assert.equal(statSync(path).mode & 0o7777, 0o700);
+      rmSync(path, { recursive: true });
+      symlinkSync(join(dir, "missing"), path);
+      run();
+      assert.ok(!existsSync(join(dir, "missing")));
+      rmSync(path);
+      runNonRoot();
+      function runNonRoot() {
+        execFileSync("/bin/bash", ["-c", script.replace("0 == 0", "123 == 0")]);
+        assert.ok(!existsSync(path));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+test("#146 不把 Bash 空占位标题写入归档或进度，完整命令保留", () => {
+  const blank = "   ▸ ✦ Bash" + " ".repeat(89) + "--",
+    real = "   ▸ ✦ Bash (sleep 125)";
+  const a = new Activity();
+  for (const line of [
+    blank,
+    "   ▾ ✧ Bash   --   [Collapse Ctrl+O]",
+    "    ▸ Bash",
+  ]) {
+    assert.ok(toolPlaceholder(line));
+    assert.equal(toolHeader(line), undefined);
+    a.capture([line], false);
+  }
+  a.capture([real], false);
+  assert.equal(a.actions.length, 1);
+  assert.equal(a.actions[0].detail, "Bash · sleep 125s");
+  assert.equal(
+    compactHistory([blank, "保留输出", real].join("\n")),
+    "保留输出\n" + real,
+  );
 });

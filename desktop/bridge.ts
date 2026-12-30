@@ -55,6 +55,7 @@ type Check = {
   minute?: number; // Legacy checkpoint
   reportedSeconds?: number;
   controlId?: number;
+  corrections?: string[];
   paused?: boolean;
   hadTakeover?: boolean;
   controlNotice?: string;
@@ -1094,6 +1095,7 @@ export class Bridge {
               started: Date.now(),
             });
             try {
+              worker.setTaskContext(prompt, c.scope, folder);
               await worker.submit(
                 "项目授权范围 " +
                   JSON.stringify(c.scope) +
@@ -1130,6 +1132,7 @@ export class Bridge {
         if (!worker || worker.closed)
           throw Error("原终端丢失，留待人工核查，未重放");
         const session = worker;
+        session.setTaskContext(prompt, c.scope, cp.folder!, cp.corrections);
         let scanned = -1,
           retryAt = 0;
         const handleControl = async () => {
@@ -1177,12 +1180,7 @@ export class Bridge {
               ack("未确认可恢复状态，未提交。");
               return;
             }
-            const ok = await session.correct(
-              "从暂停处继续上一项任务，遵循原指令和授权。先核实已有结果，不重复已完成操作。仍将完整最终答复写入原输出目录 " +
-                JSON.stringify(cp.folder) +
-                " 的 final.md。",
-              signal,
-            );
+            const ok = await session.correct(session.resumeText(), signal);
             save({ paused: !ok });
             ack(ok ? "已在原会话继续执行。" : "未确认恢复，请核对原会话。");
             return;
@@ -1231,18 +1229,19 @@ export class Bridge {
             return;
           }
           const folder = await createFolder("-" + cmd.id);
+          const corrections = [...(cp.corrections ?? []), cmd.text];
+          session.setTaskContext(prompt, c.scope, folder, corrections);
           const text =
-            "继续原任务，仅在原授权范围内按纠偏要求执行。不得访问凭据或无关文件，不直接发帖。将完整最终回答重新写到新输出目录的 final.md，不提交此文件。新输出目录 " +
+            "纠偏后使用新输出目录 " +
             JSON.stringify(folder) +
-            "。原项目范围 " +
-            JSON.stringify(c.scope) +
-            "。纠偏要求 " +
-            JSON.stringify(cmd.text);
-          if (Buffer.byteLength(text) > 48000) {
+            "。原项目范围及任务如下。" +
+            session.resumeText();
+          if (Buffer.byteLength(text) > 47900) {
+            session.setTaskContext(prompt, c.scope, cp.folder!, cp.corrections);
             ack("指令过长，未提交纠偏。");
             return;
           }
-          save({ folder });
+          save({ folder, corrections });
           const resumed = await session.correct(text, signal);
           save({ paused: !resumed });
           ack(

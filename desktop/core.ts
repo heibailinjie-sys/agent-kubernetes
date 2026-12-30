@@ -269,6 +269,23 @@ export function editorText(lines: string[]) {
     .join("\n")
     .trim();
 }
+// Called only in the short window following a program-initiated Esc.
+// A long Linux editor may scroll both the interruption badge and the result
+// path away. Bind its visible tail to the nonce from this exact dispatch.
+export function returnedDraft(lines: string[], sent: string, pasteLabel = "") {
+  if (!sent || identify(lines).phase !== "draft") return false;
+  const draft = editorText(lines);
+  if (!draft) return false;
+  if (
+    pasteLabel &&
+    draft === pasteLabel &&
+    /^\[Pasted text #\d+\]$/.test(draft)
+  )
+    return true;
+  const flat = draft.replace(/\s/g, ""),
+    original = sent.replace(/\s/g, "");
+  return /AKEND-[a-f0-9]{32}$/.test(flat) && original.endsWith(flat);
+}
 export function injectedDraft(lines: string[], sent: string, review = false) {
   if (!sent || identify(lines).phase !== "draft") return false;
   const draft = editorText(lines);
@@ -541,12 +558,21 @@ const toolTail =
   /\s+(?:(?:--|(?:\d+(?:\.\d+)?(?:ms|m|s)\s*)+)\s*)?(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i;
 // Keep the actual command for local matching only. A public summary can be
 // identical for distinct invocations (e.g. two different PowerShell commands).
+export function toolPlaceholder(line: string) {
+  const row = line.match(toolRow);
+  if (!row) return false;
+  const tail = row[2].replace(toolTail, "").trim();
+  return (
+    !tail || /^(?:--|…|\.\.\.|(?:\d+(?:\.\d+)?(?:ms|m|s)\s*)+)$/.test(tail)
+  );
+}
 export function stableTool(line: string) {
   const match = line.match(toolRow);
   if (!match) return;
   return "   ▸ ✦ " + match[1] + match[2].replace(toolTail, "").trimEnd();
 }
 export function toolHeader(line: string) {
+  if (toolPlaceholder(line)) return;
   const match = line.match(toolRow);
   if (!match) return;
   const [, name, tail] = match;

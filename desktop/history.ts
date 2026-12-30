@@ -10,7 +10,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { Terminal } from "@xterm/headless";
-import { Meta, scrub, stableHeading, stableTool, queueCount } from "./core";
+import {
+  Meta,
+  scrub,
+  stableHeading,
+  stableTool,
+  queueCount,
+  toolPlaceholder,
+} from "./core";
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export function sessionFromScreen(lines: string[], allowBanner = true) {
   // The Overview sidebar wraps UUIDs. Never concatenate the conversation column.
@@ -95,7 +102,7 @@ export class Transcript {
       repo,
     } = m;
     this.info = {
-      format: 3,
+      format: 4,
       id,
       profile,
       role,
@@ -210,6 +217,7 @@ export function compactAnimations(text: string) {
   let previous: string | undefined,
     priorRaw = "";
   for (const raw of text.split("\n")) {
+    if (toolPlaceholder(raw)) continue;
     const key = stableAnimation(raw);
     if (
       key &&
@@ -305,9 +313,9 @@ export async function historyPage(dir: string, id: string, offset: number) {
     const page = buffer.toString("utf8", 0, end);
     return {
       text:
-        record.format === 3
+        record.format === 4
           ? page
-          : record.format === 2
+          : record.format === 3 || record.format === 2
             ? compactAnimations(page)
             : compactHistory(page),
       next: offset + end < size && end ? offset + end : null,
@@ -336,6 +344,7 @@ export class ScreenRecorder {
     const clipped = this.edge
       ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd()
       : line;
+    if (toolPlaceholder(clipped)) return "";
     return stableAnimation(clipped) ?? stableHeading(clipped);
   }
   private streaming = false;

@@ -2,6 +2,8 @@ import { ScreenRecorder, Transcript, sessionFromScreen } from "./history";
 import { remoteTerminal, Remote } from "./remote";
 import {
   sleep,
+  uid,
+  returnedDraft,
   workspaceTrustPrompt,
   bypassPrompt,
   terminalReply,
@@ -93,6 +95,10 @@ async function start() {
   const changes: string[] = [],
     tools = new Set<string>();
   const activity = new Activity();
+  const linuxWorker = !!meta.remote && meta.role === "worker";
+  let pasteLabel = "",
+    draftCandidate = "",
+    draftSince = 0;
   let submitted = "",
     clearOnPause = false;
   let dispatched = false,
@@ -238,12 +244,25 @@ async function start() {
       clearOnPause &&
       pauseUntil > Date.now() &&
       next.phase === "draft" &&
-      injectedDraft(lines, submitted)
+      !busy &&
+      !stopping
     ) {
-      clearOnPause = false;
-      p.write("\x15");
-      change("暂停 · 已请求清除原指令草稿，等待空白输入框");
-    }
+      const draft = editorText(lines);
+      if (draft !== draftCandidate) {
+        draftCandidate = draft;
+        draftSince = Date.now();
+      } else if (
+        Date.now() - draftSince >= 300 &&
+        (injectedDraft(lines, submitted) ||
+          (linuxWorker && returnedDraft(lines, submitted, pasteLabel)))
+      ) {
+        clearOnPause = false;
+        // A bracketed paste is a single logical line even when it wraps.
+        // Never submit the restored draft. Require the blank prompt afterwards.
+        p.write(linuxWorker ? "\x05\x15" : "\x15");
+        change("暂停 · 已核对本轮草稿并请求清空，等待空白输入框");
+      }
+    } else draftCandidate = "";
     // Resumed screens can still contain the previous turn's completion badge.
     if (
       meta.role === "worker" &&
@@ -431,7 +450,13 @@ async function start() {
       return;
     }
     history = (history + data).slice(-2000000);
-    term.write(data, () => (dirty = true));
+    term.write(data, () => {
+      dirty = true;
+      if (linuxWorker && pending && submitted && !manual) {
+        const label = editorText(screen());
+        if (/^\[Pasted text #\d+\]$/.test(label)) pasteLabel = label;
+      }
+    });
     send({ data });
   });
   function input(m: any) {
@@ -515,6 +540,7 @@ async function start() {
       refresh();
       if ((manual && !m.local) || busy || info.phase !== "running") return;
       if (secondEsc) return;
+      draftCandidate = "";
       clearOnPause = !!submitted;
       pauseUntil = Date.now() + 8500;
       // Separate writes: two adjacent escape bytes can be parsed as a key sequence.
@@ -554,8 +580,11 @@ async function start() {
         if (m.correction) return;
         throw Error("终端未就绪");
       }
+      const payload = linuxWorker
+        ? m.text + "。本轮输入标记（无需回显） AKEND-" + uid()
+        : m.text;
       if (
-        Buffer.byteLength(m.text) > 48000 ||
+        Buffer.byteLength(payload) > 48000 ||
         /[\x00-\x1f\x7f-\x9f]/.test(m.text)
       )
         throw Error("输入内容过长或含控制字符");
@@ -566,10 +595,11 @@ async function start() {
       held = false;
       pauseUntil = 0;
       pending = true;
-      submitted = m.text;
+      pasteLabel = "";
+      submitted = payload;
       clearOnPause = false;
       busy = true;
-      p.write("\x1b[200~" + m.text + "\x1b[201~");
+      p.write("\x1b[200~" + submitted + "\x1b[201~");
       if (review) {
         // A slow TUI may swallow Enter while rendering a bracketed paste.
         // Never re-paste. Retry only while the same editor contents persist.
@@ -690,7 +720,13 @@ async function start() {
   setInterval(() => {
     if (Date.now() - lease > 180000) stop();
     else if (conn) {
-      if (pauseUntil && Date.now() > pauseUntil) pauseUntil = 0;
+      if (pauseUntil && Date.now() > pauseUntil) {
+        if (clearOnPause && info.phase === "draft")
+          change("暂停 · 未能核对草稿，保留输入内容");
+        pauseUntil = 0;
+        clearOnPause = false;
+      }
+      if (clearOnPause && pauseUntil && info.phase === "draft") dirty = true;
       status();
     }
   }, 350);

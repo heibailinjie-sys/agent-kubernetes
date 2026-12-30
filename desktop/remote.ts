@@ -359,12 +359,20 @@ export function processScript(pid: number, start: string, stop: boolean) {
 // may merge stderr into stdout; neither stream is safe to put in activity logs.
 export function terminalFailure(output: string, code?: number, review = false) {
   const suffix = Number.isInteger(code) ? "（退出码 " + code + "）" : "";
+  if (/ak-exec-no-directory/.test(output))
+    return Error(
+      "执行临时目录创建失败" +
+        suffix +
+        "，请检查容器 /tmp、/var/tmp 或主目录的权限及空间。",
+    );
   if (review && /ak-review-no-directory/.test(output))
     return Error(
       "审查目录创建失败" +
         suffix +
         "，/tmp、/var/tmp 和用户主目录均无法创建或进入私有目录，请检查挂载、权限及剩余空间。",
     );
+  if (!review && /ak-review-collision/.test(output))
+    return Error("执行临时目录已存在，拒绝复用" + suffix);
   if (review && /ak-review-collision/.test(output))
     return Error(
       "审查目录创建失败" + suffix + "，随机目录名已存在，拒绝复用。",
@@ -427,12 +435,20 @@ export function panicSignature(output: string) {
   );
 }
 
+// Some CLI shell helpers ignore TMPDIR and write /tmp/codeagent-*-cwd.
+// Only repair a missing container directory. Never replace links, chmod
+// existing paths, or escalate privileges.
+export const executionTempSetup = [
+  "if [[ ! -e /tmp && ! -L /tmp && $EUID == 0 ]]; then",
+  "  if mkdir -m 1777 -- /tmp 2>/dev/null; then echo ak-exec-tmp-created >&2; fi",
+  "fi",
+].join("\n");
+
 // Try the actual mkdir and cd in the launch shell. A separate access probe
 // can succeed on a read-only mount or race another session.
-function selectReviewDirectory(seed: string) {
-  const name = posix.basename(seed);
+function selectPrivateDirectory(name: string, review: boolean) {
   return [
-    "umask 077",
+    review ? "umask 077" : executionTempSetup,
     "ak_dir=''",
     'for ak_base in /tmp /var/tmp "${HOME:-}"; do',
     '  [[ "$ak_base" == /* && "$ak_base" != / && ! "$ak_base" =~ [[:cntrl:]] ]] || continue',
@@ -442,12 +458,14 @@ function selectReviewDirectory(seed: string) {
     '  mkdir -m 700 -- "$ak_path" 2>/dev/null || continue',
     '  if [[ ! -L "$ak_path" && -O "$ak_path" ]] && cd -P -- "$ak_path" 2>/dev/null; then',
     '    ak_dir="$PWD"',
-    '    export TMPDIR="$ak_dir"',
+    '    export TMPDIR="$ak_dir" TMP="$ak_dir" TEMP="$ak_dir"',
     "    break",
     "  fi",
     '  rmdir -- "$ak_path" 2>/dev/null || true',
     "done",
-    'if [[ -z "$ak_dir" ]]; then echo ak-review-no-directory >&2; exit 2; fi',
+    review
+      ? 'if [[ -z "$ak_dir" ]]; then echo ak-review-no-directory >&2; exit 2; fi'
+      : 'if [[ -z "$ak_dir" ]]; then echo ak-exec-no-directory >&2; exit 2; fi',
     "",
   ].join("\n");
 }
@@ -467,16 +485,19 @@ export async function remoteTerminal(
     throw Error("独立审查必须使用新的私有目录");
   const ssh = await connect(r);
   const marker = "AK-" + id + ":";
+  const tempName = review ? posix.basename(cwd) : "ak-exec-" + id;
+  let tempPath = "";
   const script =
     "type -P codeagent >/dev/null || { echo 'codeagent: command not found' >&2; exit 127; }; " +
+    selectPrivateDirectory(tempName, review) +
     (review
-      ? selectReviewDirectory(cwd)
-      : "cd -- " + quote(cwd) + " || exit 2; ") +
+      ? ""
+      : "cd -- " +
+        quote(cwd) +
+        ' || { rmdir -- "$ak_dir" 2>/dev/null; exit 2; }; ') +
     "s=$(cat /proc/$$/stat) || { echo ak-proc-unavailable >&2; exit 2; }; tick=$(printf '%s' \"$s\" | sed 's/^.*) //' | cut -d' ' -f20); [[ $tick =~ ^[0-9]+$ ]] || { echo ak-proc-unavailable >&2; exit 2; }; printf '\\n" +
     marker +
-    (review
-      ? '%s:%s:%s\\n\' "$$" "$tick" "$ak_dir"; exec '
-      : '%s:%s\\n\' "$$" "$tick"; exec ') +
+    '%s:%s:%s\\n\' "$$" "$tick" "$ak_dir"; exec ' +
     ["codeagent", ...args].join(" ");
   let pid = 0,
     start = "",
@@ -506,16 +527,14 @@ export async function remoteTerminal(
           // SSH command, only after PID verification and only if still empty.
           const state = await run(
             r,
-            review
-              ? "status=$(\n" +
-                  check +
-                  "\n) || exit 2\n" +
-                  'if [ "$status" = gone ]; then rmdir -- ' +
-                  quote(cwd) +
-                  " 2>/dev/null || true; fi\n" +
-                  'echo "$status"'
-              : check,
-            review ? "/" : "",
+            "status=$(\n" +
+              check +
+              "\n) || exit 2\n" +
+              'if [ "$status" = gone ]; then rmdir -- ' +
+              quote(tempPath) +
+              " 2>/dev/null || true; fi\n" +
+              'echo "$status"',
+            "/",
           );
           if (state.trim() === "gone") {
             confirmed = true;
@@ -640,32 +659,38 @@ export async function remoteTerminal(
             }
             initial += s;
             const m = new RegExp(
-              marker +
-                "(\\d+):(\\d+)" +
-                (review ? ":([^\\r\\n]+)" : "") +
-                "\\r*\\n",
+              marker + "(\\d+):(\\d+)" + ":([^\\r\\n]+)" + "\\r*\\n",
             ).exec(initial);
             if (!m) {
               if (initial.length > 65536) ended("启动输出超过 64 KiB");
               return;
             }
-            if (review) {
+            {
               const actual = m[3];
               if (
                 !posix.isAbsolute(actual) ||
                 posix.normalize(actual) !== actual ||
                 /[\x00-\x1f\x7f]/.test(actual) ||
-                posix.basename(actual) !== posix.basename(cwd)
+                posix.basename(actual) !== tempName
               )
-                return ended("审查目录标记无效");
-              cwd = actual;
+                return ended("私有临时目录标记无效");
+              tempPath = actual;
+              if (review) cwd = actual;
               const parent = posix.dirname(actual);
               diagnostic(
-                "已创建私有审查目录 · " +
+                (review ? "已创建私有审查目录 · " : "已创建执行临时目录 · ") +
                   (parent === "/tmp" || parent === "/var/tmp"
                     ? parent
                     : "用户主目录或挂载路径"),
               );
+            }
+            if (!review) {
+              if ((initial + stderr).includes("ak-exec-tmp-created"))
+                diagnostic("已在容器内补建缺失的 /tmp（1777）");
+              if (!tempPath.startsWith("/tmp/"))
+                diagnostic(
+                  "已回退临时目录。若工具固定写入 /tmp，请检查容器该目录是否可用。",
+                );
             }
             pid = Number(m[1]);
             start = m[2];

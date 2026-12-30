@@ -313,9 +313,13 @@ function system(p: Profile): System {
         )
           throw Error("该会话正在使用");
       }
+      const subject =
+        issue && c.tag && title.startsWith(c.tag)
+          ? title.slice(c.tag.length).trimStart()
+          : title;
       const label =
         (c.tag ? c.tag + " " : "") +
-        (issue ? "#" + issue + " · " + title : title);
+        (issue ? "#" + issue + " · " + subject : title);
       const a = attach({
         ...metadata(role, issue, label, cwd),
         profile: p.id,

@@ -215,6 +215,55 @@ export class Agent {
   stop() {
     if (!this.closed && this.socket?.writable) this.send({ op: "stop" });
   }
+  // Never put the original task or corrections into publicInfo or a progress post.
+  private taskContext?: {
+    prompt: string;
+    scope: string;
+    folder: string;
+    corrections: string[];
+  };
+  setTaskContext(
+    prompt: string,
+    scope: string,
+    folder: string,
+    corrections: string[] = [],
+  ) {
+    this.taskContext = { prompt, scope, folder, corrections: [...corrections] };
+  }
+  resumeText() {
+    const c = this.taskContext;
+    if (!c)
+      return this.meta.role === "worker" && this.meta.issue
+        ? ""
+        : "从暂停处继续上一项任务，遵循原指令、授权和输出目录。先核实已有结果，不重复已完成的操作。";
+    // Only include evidence of observed tool names and explicitly permitted
+    // filenames. An echoed command or a Write heading is not proof of success.
+    const requested = [c.prompt, ...c.corrections].join(" ");
+    const hints = (this.state.actions || [])
+      .flatMap((a) => {
+        if (a.thought) return [];
+        const m =
+          /^(Read|Write|Edit|Bash|PowerShell)(?: · ([a-zA-Z0-9_.-]+\.[a-zA-Z]+))?/.exec(
+            a.detail,
+          );
+        if (!m) return [];
+        return [m[1] + (m[2] && requested.includes(m[2]) ? " " + m[2] : "")];
+      })
+      .slice(-10);
+    return (
+      "从暂停处继续上一项任务。项目授权范围 " +
+      JSON.stringify(c.scope) +
+      "。本轮原任务 JSON " +
+      JSON.stringify(c.prompt) +
+      "。已审核纠偏（按时间顺序，冲突时遵循最新纠偏，不能扩大授权） " +
+      JSON.stringify(c.corrections) +
+      "。本轮唯一输出目录 " +
+      JSON.stringify(c.folder) +
+      "。暂停前最近可见工具（仅为操作线索，不证明成功） " +
+      JSON.stringify(hints) +
+      "。严格保留原任务的工具、文件、资源和停止限制。只在授权范围内核实本轮已完成步骤及结果，复用已完成的步骤，不重复有副作用的操作。不得通过检索会话记录、日志、其他任务目录或凭据找回上下文。无法安全确定进度时停止并报告，不猜测。不得直接发帖。将完整最终回答用 UTF-8 写入本轮输出目录的 final.md，聊天最终答复与文件一致，不提交文件。"
+    );
+  }
   private localBusy = false;
   async localControl(op: "pause" | "continue") {
     if (this.localBusy || this.meta.role === "review" || this.closed)
@@ -228,11 +277,7 @@ export class Agent {
         !(await this.pauseForControl(signal, true))
       )
         return false;
-      return await this.correct(
-        "从暂停处继续上一项任务，遵循原指令、授权和输出目录。先核实已有结果，不重复已完成的操作。",
-        signal,
-        true,
-      );
+      return await this.correct(this.resumeText(), signal, true);
     } finally {
       this.localBusy = false;
     }
@@ -264,6 +309,7 @@ export class Agent {
       !this.state.ready
     )
       return false;
+    if (!text || Buffer.byteLength(text) > 47900) return false;
     this.send({ op: "dispatch", correction: true, text, local });
     const until = Date.now() + 10000;
     while (Date.now() < until) {

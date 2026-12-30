@@ -241,9 +241,8 @@ header {
 .item,
 .cols {
   display: grid;
-  grid-template-columns:
-    minmax(180px, 2fr) minmax(95px, 0.9fr) minmax(90px, 0.8fr)
-    minmax(100px, 1.3fr) 80px 16px;
+  grid-template-columns: minmax(0, 1fr) 68px clamp(124px, 12vw, 170px)
+    clamp(132px, 16vw, 250px) 74px 18px;
   gap: 10px;
   align-items: center;
   text-align: left;
@@ -276,6 +275,34 @@ header {
 }
 .item b {
   font-size: 14px;
+}
+.sessions .session-link,
+.sessions .review-link,
+.sessions .pill {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.sessions .session-name {
+  display: block;
+  text-align: left;
+}
+.sessions .session-model {
+  overflow-wrap: anywhere;
+}
+.sessions .inline-model { display: none; }
+.sessions.no-model .item,
+.sessions.no-model .cols {
+  grid-template-columns: minmax(0, 1fr) 68px 142px 74px 18px;
+}
+.sessions.no-model .session-model { display: none; }
+@media (max-width: 1020px) {
+  .sessions .item,
+  .sessions .cols {
+    grid-template-columns: minmax(0, 1fr) 68px 142px 74px 18px;
+  }
+  .sessions .session-model { display: none; }
+  .sessions .inline-model { display: inline; }
 }
 .item time {
   font:
