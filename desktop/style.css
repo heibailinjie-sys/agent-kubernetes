@@ -792,5 +792,6 @@ body:has(#guide[open]) {
 
 #historySearch { width:220px; }
 #pause[hidden]{display:none}
-#screen.transcript{white-space:pre-wrap;overflow-wrap:anywhere;color:#e1e9f8;font:15px/1.55 Consolas,monospace;overflow:auto;user-select:text;margin:0;}
+#screen.transcript.wrapped{white-space:pre-wrap;overflow-wrap:anywhere}
+#screen.transcript{white-space:pre;min-width:0;color:#e1e9f8;font:15px/1.55 Consolas,monospace;overflow:auto;user-select:text;margin:0;}
 #archivePages {gap:8px}

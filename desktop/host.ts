@@ -1,4 +1,4 @@
-import { Transcript, sessionFromScreen } from "./history";
+import { ScreenRecorder, Transcript, sessionFromScreen } from "./history";
 import { remoteTerminal, Remote } from "./remote";
 import {
   sleep,
@@ -23,7 +23,7 @@ async function start() {
     allowProposedApi: true,
     cols: 142,
     rows: 42,
-    scrollback: 0,
+    scrollback: meta.archiveDir ? 1 : 0,
   });
   const cmd = meta.remote
     ? undefined
@@ -60,6 +60,9 @@ async function start() {
     record(() => {
       journal = new Transcript(meta.archiveDir!, meta);
     });
+  const recorder = journal
+    ? new ScreenRecorder(term, journal, record)
+    : undefined;
   let conn: Socket | undefined,
     history = "",
     manual = meta.role === "manual",
@@ -323,6 +326,7 @@ async function start() {
     if (finished) return;
     finished = true;
     term.write("", () => {
+      recorder?.finish();
       record(() => {
         journal?.observe(
           meta.role === "manual"
@@ -359,7 +363,6 @@ async function start() {
     else void verifyLocal();
   });
   p.onData((data) => {
-    record(() => journal?.data(data));
     history = (history + data).slice(-2000000);
     term.write(data, () => (dirty = true));
     send({ data });
@@ -399,6 +402,7 @@ async function start() {
     ) {
       const w = Math.min(400, Math.max(40, m.cols)),
         h = Math.min(150, Math.max(12, m.rows));
+      recorder?.capture();
       p.resize(w, h);
       term.resize(w, h);
       dirty = true;

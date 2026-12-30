@@ -1064,10 +1064,12 @@ async function historyWindow() {
   content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 id="title" class="cut">历史会话</h2><small id="pid"></small></div><span class="push pill">只读回看</span></header>
   <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span>历史终端输出</span><div class="push term-zoom"><button id="smaller">−</button><span id="point"></span><button id="larger">+</button><button id="maximize">⛶ 最大化 / 还原</button></div></div>
   <pre tabindex="0" class="transcript" id="screen">正在读取…</pre>
-  <div class="row note" id="archivePages"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button><small>仅显示本地保存的输出</small></div></section>
+  <div class="row note" id="archivePages"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button><label class="check"><input type="checkbox" id="wrapLines">自动换行</label></div></section>
   <aside class="panel"><div class="block"><h2>会话控制</h2><button class="primary" id="resume" disabled>人工续做</button><p class="wrap" id="why"></p></div><div class="block"><h2>会话信息</h2><p id="time" class="wrap"></p><small>工作目录</small><p class="wrap" id="cwd"></p><small>会话 ID</small><p class="wrap" id="sid"></p></div></aside></div>`;
   const screen = el("screen"),
     button = (id: string) => el(id) as HTMLButtonElement;
+  const wrap = el("wrapLines") as HTMLInputElement;
+  wrap.onchange = () => screen.classList.toggle("wrapped", wrap.checked);
   let size = 15;
   function resize(n: number) {
     size = Math.max(8, Math.min(28, size + n));

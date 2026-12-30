@@ -2264,11 +2264,10 @@ test("历史会话 · 侧栏跨行、参数校验、长记录、脱敏和重启�
   try {
     const meta = metadata("manual", 0, "sample", dir);
     const a = new Transcript(dir, meta);
-    a.data("\x1b[31m首次输出\x1b[0m\r\npass");
-    a.data("word=hidden\n");
-    for (let i = 0; i < 2100; i++) a.data("x".repeat(1000) + "\n");
+    a.rows(["首次输出", "password=hidden"]);
+    for (let i = 0; i < 2100; i++) a.rows(["x".repeat(1000)]);
     a.observe(exampleID);
-    a.data("中文输出".repeat(80000) + "末尾");
+    a.rows(["中文输出".repeat(80000) + "末尾"]);
     a.finish(true);
     const saved = listHistory(dir);
     assert.equal(saved[0].confirmed, true);
@@ -2581,6 +2580,70 @@ test("连续故障只重试审查，出站遮盖，入站保留原单且无原�
     );
   } finally {
     b.queue.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+import { Terminal } from "@xterm/headless";
+import { ScreenRecorder } from "./history";
+test("终端归档按实际坐标恢复中英文、覆盖、清屏和滚动，退出写入最后一帧", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-layout-"));
+  const t = new Terminal({
+    cols: 80,
+    rows: 8,
+    scrollback: 1,
+    allowProposedApi: true,
+  });
+  const m = metadata("worker", 1, "session", dir);
+  const a = new Transcript(dir, m);
+  const r = new ScreenRecorder(t, a, (fn) => fn());
+  const write = (s: string) =>
+    new Promise<void>((resolve) => t.write(s, resolve));
+  try {
+    const chinese = "项目授权范围";
+    const draw =
+      Array.from(chinese, (ch, i) => "\x1b[2;" + (3 + i * 2) + "H" + ch).join(
+        "",
+      ) +
+      "\x1b[3;1HNew\x1b[3;5Hversion\x1b[3;13Havailable:\x1b[3;24H1.2616.02" +
+      "\x1b[4;1H\x1b[31mpass\x1b[4;5Hword=hidden\x1b[0m" +
+      "\x1b[5;1H进度 0%\r进度 9%";
+    await write(draw.slice(0, 4));
+    await write(draw.slice(4));
+    r.capture();
+    await write("\x1b[2J\x1b[H" + draw);
+    r.capture();
+    await write(
+      "\x1b[2J\x1b[H短暂页面\x1b[2J\x1b[H" +
+        Array.from({ length: 260 }, (_, i) => "line-" + i).join("\r\n") +
+        "\r\n最后一行",
+    );
+    await write(
+      "\x1b[?1049h\x1b[H" +
+        Array.from({ length: 20 }, (_, i) => "全屏输出-" + i).join("\r\n") +
+        "\x1b[?1049l",
+    );
+    r.finish();
+    a.finish(true);
+    const log = readTranscript(historyPath(dir, m.id), "utf8");
+    assert.equal(log.split(chinese).length, 2);
+    assert.match(
+      log,
+      /  项目授权范围\nNew version available: 1\.2616\.02\n\[已脱敏\]\n进度 9%/,
+    );
+    assert.doesNotMatch(log, /hidden|进度 0%|\x1b/);
+    assert.match(log, /短暂页面/);
+    assert.deepEqual(
+      log.match(/line-\d+/g),
+      Array.from({ length: 260 }, (_, i) => "line-" + i),
+    );
+    assert.match(log, /最后一行/);
+    assert.deepEqual(
+      log.match(/全屏输出-\d+/g),
+      Array.from({ length: 20 }, (_, i) => "全屏输出-" + i),
+    );
+  } finally {
+    t.dispose();
     rmSync(dir, { recursive: true, force: true });
   }
 });

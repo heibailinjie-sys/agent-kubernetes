@@ -9,7 +9,7 @@ import {
   lstatSync,
 } from "node:fs";
 import { join } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import type { Terminal } from "@xterm/headless";
 import { Meta, scrub } from "./core";
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export function sessionFromScreen(lines: string[], allowBanner = true) {
@@ -76,7 +76,6 @@ export class Transcript {
   private file: string;
   private fd: number;
   private info: RecordInfo;
-  private pending = "";
   private privateKey = false;
   constructor(dir: string, m: Meta) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -139,36 +138,21 @@ export class Transcript {
   event(text: string) {
     this.write("\n[" + new Date().toISOString() + "] " + scrub(text) + "\n");
   }
-  // Only the output stream, never the input socket or the SSH bootstrap object.
-  data(data: string) {
-    this.pending += data;
-    const end = Math.max(
-      this.pending.lastIndexOf("\n"),
-      this.pending.lastIndexOf("\r"),
-    );
-    if (end < 0 && this.pending.length < 65536) return;
-    this.flush(end < 0 ? this.pending.length : end + 1);
-  }
-  private flush(n: number) {
-    const clean = stripVTControlCharacters(
-      this.pending.slice(0, n).replace(/\x1b\[[\d;]*[HfABEF]/g, "\n"),
-    )
-      .replace(/\r\n?/g, "\n")
-      .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-    this.pending = this.pending.slice(n);
+  // Only accept rendered terminal rows, never raw escape sequences or input.
+  rows(rendered: string[]) {
     const lines: string[] = [];
-    for (const line of clean.split("\n")) {
+    for (const row of rendered) {
+      const line = row.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").trimEnd();
       if (/-----BEGIN [^-]*PRIVATE KEY-----/.test(line)) {
         this.privateKey = true;
         lines.push("[已脱敏]");
       }
-      if (!this.privateKey && line.trim()) lines.push(scrub(line.trimEnd()));
+      if (!this.privateKey) lines.push(scrub(line));
       if (/-----END [^-]*PRIVATE KEY-----/.test(line)) this.privateKey = false;
     }
     if (lines.length) this.write(lines.join("\n") + "\n");
   }
   finish(confirmed: boolean) {
-    this.flush(this.pending.length);
     this.info.ended = Date.now();
     this.info.confirmed = confirmed;
     this.write(
@@ -200,5 +184,118 @@ export async function historyPage(dir: string, id: string, offset: number) {
     };
   } finally {
     await file.close();
+  }
+}
+
+// The same parser and cell widths drive the live console and the recording.
+// Coalesce fragmented PTY writes. Preserve short-lived screens before clears
+// and rows scrolled out before the next sample, including long command output.
+export class ScreenRecorder {
+  private previous: Record<"normal" | "alternate", string[]> = {
+    normal: [],
+    alternate: [],
+  };
+  private overflow: string[] = [];
+  private timer?: ReturnType<typeof setTimeout>;
+  private finished = false;
+  constructor(
+    private term: Terminal,
+    private log: Transcript,
+    private record: (fn: () => void) => void,
+  ) {
+    const beforeClear = () => {
+      this.capture();
+      return false;
+    };
+    term.parser.registerCsiHandler({ final: "J" }, (params) =>
+      params[0] === 2 ||
+      params[0] === 3 ||
+      (!params[0] && !term.buffer.active.cursorX && !term.buffer.active.cursorY)
+        ? beforeClear()
+        : false,
+    );
+    for (const final of ["h", "l"])
+      term.parser.registerCsiHandler({ prefix: "?", final }, (params) =>
+        params.some((n) => n === 1049 || n === 1047 || n === 47)
+          ? beforeClear()
+          : false,
+      );
+    // Alternate-screen apps have no scrollback. Capture at the bottom
+    // margin before the next line feed can discard the top row.
+    term.onLineFeed(() => {
+      const b = term.buffer.active;
+      if (b.type === "alternate" && b.cursorY === term.rows - 1) this.capture();
+    });
+    // Switching buffers also emits a scroll notification, but no line was lost.
+    let active = term.buffer.active.type;
+    term.onScroll(() =>
+      this.record(() => {
+        const b = term.buffer.active;
+        if (b.type !== active) {
+          active = b.type;
+          if (active === "alternate") this.previous.alternate = [];
+          return;
+        }
+        if (this.finished || b.cursorY !== term.rows - 1) return;
+        if (b.type === "alternate") {
+          this.previous[b.type].shift();
+          return;
+        }
+        if (!b.baseY) return;
+        const row = b.getLine(b.baseY - 1)?.translateToString(true) ?? "";
+        if (row !== this.previous[b.type].shift()) this.overflow.push(row);
+        if (this.overflow.length >= 128) this.drain();
+      }),
+    );
+    term.onWriteParsed(() => {
+      if (this.finished || this.timer) return;
+      this.timer = setTimeout(() => {
+        this.timer = undefined;
+        this.capture();
+      }, 150);
+    });
+  }
+  private drain() {
+    if (this.overflow.length) this.log.rows(this.overflow.splice(0));
+  }
+  capture() {
+    if (this.finished) return;
+    this.record(() => {
+      this.drain();
+      const b = this.term.buffer.active;
+      const rows = Array.from(
+        { length: this.term.rows },
+        (_, i) => b.getLine(b.baseY + i)?.translateToString(true) ?? "",
+      );
+      if (!rows.some((r) => r.trim())) return;
+      // Match unchanged rows even when the TUI moves its panels. Keep the
+      // multiplicity of identical messages on the same screen.
+      const remaining = new Map<string, number>();
+      for (const line of this.previous[b.type])
+        remaining.set(line, (remaining.get(line) ?? 0) + 1);
+      const added: string[] = [];
+      let gap = false;
+      for (const row of rows) {
+        if (!row.trim()) {
+          gap = added.length > 0;
+          continue;
+        }
+        const count = remaining.get(row) ?? 0;
+        if (count) {
+          remaining.set(row, count - 1);
+          continue;
+        }
+        if (gap) added.push("");
+        added.push(row);
+        gap = false;
+      }
+      this.previous[b.type] = rows;
+      if (added.length) this.log.rows(added);
+    });
+  }
+  finish() {
+    clearTimeout(this.timer);
+    this.capture();
+    this.finished = true;
   }
 }
