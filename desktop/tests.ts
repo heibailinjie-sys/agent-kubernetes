@@ -3481,3 +3481,116 @@ test("#149 异常快照只审一次，跨进度与最终回帖去重，不放行
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("#150 通用工具识别，跨状态回放旧归档，只合并重绘", () => {
+  const header =
+    "   ▾ ✧ TaskOutput (task_id=sample, timeout=400000)   --   [Collapse ctrl+o]";
+  const stop = "   ▾ ✧ TaskStop (task_id=sample)   --   [Collapse ctrl+o]";
+  const write = "   ▸ ✦ Write (final.md)";
+  const old = compactHistory(
+    [
+      ...Array.from({ length: 23 }, (_, i) =>
+        i % 2 ? header : header.replace("✧", "✦"),
+      ),
+      "[2026-12-30T10:01:32Z] 暂停",
+      header,
+      "  ▸ shells: 1",
+      header,
+      header.replace("--", "1m 39s"),
+      "✦ TaskStop --",
+      "✧ TaskStop --",
+      stop,
+      "   task_id=sample",
+      stop.replace("--", "10ms"),
+      write,
+      " - 一项已完成",
+      write,
+      "",
+      " - 第二项",
+      " - 第二项完成",
+      "▸ Bash (echo a)",
+      "▸ Bash (echo a)",
+    ].join("\n"),
+  );
+  assert.equal(old.match(/TaskOutput/g)?.length, 1);
+  assert.equal(old.match(/TaskStop/g)?.length, 1);
+  assert.equal(old.match(/Write/g)?.length, 1);
+  assert.equal(old.match(/Bash/g)?.length, 2);
+  assert.match(old, /1m 39s[\s\S]*暂停[\s\S]*10ms/);
+  assert.doesNotMatch(old, /✧|Collapse/);
+});
+
+test("#150 进度按调用更新，插入新行、短暂消失和最终耗时不重复，独立调用保留", () => {
+  const a = new Activity();
+  const shell = "▾ ✧ Bash (printf 'hidden' 42)    --   [Collapse ctrl+o]";
+  const end = shell.replace("✧", "✦").replace("--", "69ms");
+  const other = "▾ ✦ FutureTool_v2 (secret_arg)   --  [Expand ctrl+o]";
+  a.capture([shell], false);
+  a.capture([other], false);
+  a.capture([other, end], false);
+  assert.deepEqual(
+    a.actions.map((x) => x.detail),
+    ["Bash · printf · 69ms", "FutureTool_v2"],
+  );
+  a.capture([other, end.replace("69ms", "105ms")], false);
+  assert.equal(a.actions.length, 2);
+  assert.equal(a.actions[0].detail, "Bash · printf · 105ms");
+  a.capture([other, end, shell], false);
+  assert.equal(a.actions.length, 3);
+  a.capture([other, end, end], false);
+  assert.equal(a.actions.length, 3);
+  const state = new Agent(metadata("worker", 150, "sample", "."), () => {})
+    .state;
+  state.actions = a.actions;
+  const summary = progressReport("1 分钟", state, 1, false);
+  assert.equal(summary.match(/Bash/g)?.length, 1);
+  assert.doesNotMatch(summary, /secret_arg|hidden/);
+  assert.equal(toolHeader(" ▾ Stats"), undefined);
+  assert.equal(toolHeader(" ▸ shells: 1"), undefined);
+  assert.equal(toolHeader(" ✧ TaskStop   --"), undefined);
+  const b = new Activity();
+  for (const row of [end, other, end]) b.capture([row], false);
+  assert.equal(b.actions.length, 3);
+});
+
+test("#150 新 TXT 的工具耗时原位更新，保留中文输出与独立的再次调用", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-150-"));
+  const m = metadata("worker", 150, "演示", dir);
+  const log = new Transcript(dir, m);
+  const term = new Terminal({ allowProposedApi: true, cols: 140, rows: 12 });
+  const r = new ScreenRecorder(term, log, (fn) => fn());
+  const header = "   ▾ ✧ TaskOutput (task_id=demo)    --   [Collapse ctrl+o]";
+  const done = header.replace("--", "1m 39s").replace("✧", "✦");
+  const draw = async (...lines: string[]) => {
+    await new Promise<void>((resolve) =>
+      term.write("\x1b[H\x1b[2J" + lines.join("\r\n"), resolve),
+    );
+    r.capture();
+  };
+  try {
+    await draw("中文开头", header);
+    log.event("已暂停");
+    await draw("中文开头", header.replace("✧", "✦"), "中文输出");
+    await draw("中文开头", done.replace("1m 39s", "1m 20s"), "中文输出");
+    await draw("中文开头", done, "中文输出", header);
+    await draw(
+      "中文开头",
+      done,
+      "中文输出",
+      done.replace("1m 39s", "12ms"),
+      "保留末尾",
+    );
+    r.finish();
+    log.finish(true);
+    const raw = readTranscript(historyPath(dir, m.id), "utf8");
+    assert.equal(raw.match(/TaskOutput/g)?.length, 2);
+    assert.match(
+      raw,
+      /中文开头[\s\S]*1m 39s[\s\S]*已暂停[\s\S]*中文输出[\s\S]*12ms[\s\S]*保留末尾/,
+    );
+    assert.doesNotMatch(raw, /Collapse|✧|�/);
+  } finally {
+    term.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,6 @@
 import {
   closeSync,
+  writeSync,
   openSync,
   writeFileSync,
   readFileSync,
@@ -14,9 +15,9 @@ import {
   Meta,
   scrub,
   stableHeading,
-  stableTool,
+  parseTool,
+  ToolCalls,
   queueCount,
-  toolPlaceholder,
 } from "./core";
 export const uuidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 export function sessionFromScreen(lines: string[], allowBanner = true) {
@@ -102,7 +103,7 @@ export class Transcript {
       repo,
     } = m;
     this.info = {
-      format: 4,
+      format: 5,
       id,
       profile,
       role,
@@ -126,8 +127,18 @@ export class Transcript {
     );
     this.save();
   }
+  private offset = 0;
+  private slots = new Map<number, number>();
+  // Reserve ASCII space at the end of an active header. Positional writes
+  // preserve UTF-8 offsets and do not move the append cursor.
+  duration(id: number, elapsed: string) {
+    const at = this.slots.get(id);
+    if (at === undefined || !/^[0-9.ms ]{1,20}$/.test(elapsed)) return;
+    writeSync(this.fd, elapsed.padEnd(20), at, "utf8");
+  }
   private write(s: string) {
     writeFileSync(this.fd, s, "utf8");
+    this.offset += Buffer.byteLength(s);
   }
   private save() {
     const path = this.file + ".json";
@@ -148,7 +159,7 @@ export class Transcript {
     this.write("\n[" + new Date().toISOString() + "] " + scrub(text) + "\n");
   }
   // Only accept rendered terminal rows, never raw escape sequences or input.
-  rows(rendered: string[]) {
+  rows(rendered: string[], pending?: number) {
     const lines: string[] = [];
     for (const row of rendered) {
       const line = row.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").trimEnd();
@@ -158,6 +169,16 @@ export class Transcript {
       }
       if (!this.privateKey) lines.push(scrub(line));
       if (/-----END [^-]*PRIVATE KEY-----/.test(line)) this.privateKey = false;
+    }
+    if (
+      pending !== undefined &&
+      lines.length === 1 &&
+      !lines[0].includes("[已脱敏]")
+    ) {
+      this.slots.set(pending, this.offset + Buffer.byteLength(lines[0]) + 3);
+      if (this.slots.size > 150)
+        this.slots.delete(this.slots.keys().next().value!);
+      lines[0] += " ".repeat(23);
     }
     if (lines.length) this.write(lines.join("\n") + "\n");
   }
@@ -208,30 +229,63 @@ const activityHeading = /^\s*(?:▸\s*)?[▸▾]\s*(?:Thought|思考)[:：]/i;
 function stableAnimation(row: string) {
   const count = queueCount(row);
   if (count !== undefined) return "排队中 · " + count + " 个消息";
-  return stableTool(row);
+  return undefined;
 }
-// Older TXT pages do not have frame boundaries. Merge only adjacent
-// animation variants, never identical static calls or unrelated output.
+// Legacy pages have no frame boundaries. Only join animated or timed
+// transitions, never globally deduplicate static commands.
 export function compactAnimations(text: string) {
   const out: string[] = [];
-  let previous: string | undefined,
-    priorRaw = "";
-  for (const raw of text.split("\n")) {
-    if (toolPlaceholder(raw)) continue;
-    const key = stableAnimation(raw);
-    if (
-      key &&
-      key === previous &&
-      (queueCount(raw) !== undefined ||
-        (raw !== priorRaw &&
-          /[✧✦]|\[(?:Expand|Collapse) Ctrl\+O\]/i.test(raw + priorRaw)))
-    ) {
-      priorRaw = raw;
+  const active = new Map<string, { index: number; raw: string }>();
+  let previous: string | undefined;
+  const rows = text.split("\n");
+  for (const [i, raw] of rows.entries()) {
+    const tool = parseTool(raw);
+    if (tool?.placeholder) continue;
+    if (tool) {
+      const { title, duration, pending } = tool;
+      const old = active.get(title);
+      if (
+        old &&
+        (pending || duration) &&
+        (old.raw !== raw || /\btask_id=/.test(tool.args))
+      ) {
+        if (duration) {
+          out[old.index] = title + "   " + duration;
+          active.delete(title);
+        } else old.raw = raw;
+        continue;
+      }
+      // A static heading can reappear inside a streamed line. Only fold
+      // it if the following row demonstrably extends that interrupted line.
+      const prior = out.findLastIndex((l) => l.trim());
+      const next = i + (rows[i + 1]?.trim() ? 1 : 2);
+      const before = out[prior] || "",
+        after = rows[next] || "";
+      const continuedList =
+        /^\s*[-*]\s+/.test(before) &&
+        /^\s*[-*]\s+/.test(after) &&
+        rows[next + 1]?.startsWith(after) &&
+        rows[next + 1].length > after.length;
+      if (
+        !duration &&
+        !pending &&
+        prior >= 0 &&
+        out.slice(-32).includes(title) &&
+        out[prior].trim().length >= 4 &&
+        ((after.startsWith(before) && after.length > before.length) ||
+          continuedList)
+      )
+        continue;
+      if (pending) active.set(title, { index: out.length, raw });
+      else active.delete(title);
+      out.push(title + (duration ? "   " + duration : ""));
+      previous = undefined;
       continue;
     }
+    const key = stableAnimation(raw);
+    if (key && key === previous) continue;
     out.push(key ?? raw);
     previous = key;
-    priorRaw = raw;
   }
   return out.join("\n");
 }
@@ -313,9 +367,9 @@ export async function historyPage(dir: string, id: string, offset: number) {
     const page = buffer.toString("utf8", 0, end);
     return {
       text:
-        record.format === 4
+        record.format === 5
           ? page
-          : record.format === 3 || record.format === 2
+          : record.format === 4 || record.format === 3 || record.format === 2
             ? compactAnimations(page)
             : compactHistory(page),
       next: offset + end < size && end ? offset + end : null,
@@ -333,6 +387,7 @@ export class ScreenRecorder {
     normal: [],
     alternate: [],
   };
+  private calls = { normal: new ToolCalls(), alternate: new ToolCalls() };
   private edge?: number;
   private row(index: number) {
     const line =
@@ -344,8 +399,11 @@ export class ScreenRecorder {
     const clipped = this.edge
       ? line.replace(/\s{2,}[█▄▀»]\s*$/, "").trimEnd()
       : line;
-    if (toolPlaceholder(clipped)) return "";
-    return stableAnimation(clipped) ?? stableHeading(clipped);
+    const tool = parseTool(clipped);
+    if (tool?.placeholder) return "";
+    return tool
+      ? clipped
+      : (stableAnimation(clipped) ?? stableHeading(clipped));
   }
   private streaming = false;
   private partial?: {
@@ -363,7 +421,8 @@ export class ScreenRecorder {
   private finished = false;
   constructor(
     private term: Terminal,
-    private log: Pick<Transcript, "rows">,
+    private log: Pick<Transcript, "rows"> &
+      Partial<Pick<Transcript, "duration">>,
     private record: (fn: () => void) => void,
   ) {
     const beforeClear = () => {
@@ -462,7 +521,26 @@ export class ScreenRecorder {
       const added: string[] = [];
       let position = -1;
       let gap = false;
-      for (const row of rows) {
+      const tools = this.calls[b.type].frame(rows);
+      for (const [i, row] of rows.entries()) {
+        const tool = tools[i];
+        if (tool) {
+          const id = b.type === "alternate" ? -tool.id : tool.id;
+          if (tool.fresh) {
+            this.flushPartial();
+            if (added.length) this.log.rows(added.splice(0));
+            if (this.log.duration) this.log.rows([tool.title], id);
+            else
+              this.log.rows([
+                tool.title + (tool.duration ? "   " + tool.duration : ""),
+              ]);
+            this.streaming = false;
+            position = -1;
+            gap = false;
+          }
+          if (tool.timingChanged) this.log.duration?.(id, tool.duration);
+          continue;
+        }
         if (!row.trim()) {
           gap = added.length > 0;
           continue;

@@ -510,7 +510,7 @@ export function decision(
 // Summarize allowlisted actions, never copy shell strings or stdout.
 function shellSummary(args: string) {
   const cmd = args.match(
-    /^(git (?:status|diff|log|show|grep|pull|checkout|rev-parse)|npm (?:test|run|ci|install)|sleep|Start-Sleep|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path|docker|bash|sh|cmake|make|codeagent|pip|tail|head|cp|mkdir|tar)\b/i,
+    /^(git (?:status|diff|log|show|grep|pull|checkout|rev-parse)|npm (?:test|run|ci|install)|sleep|printf|Start-Sleep|python3?|pytest|rg|ls|cat|find|grep|Get-ChildItem|Get-Content|Test-Path|docker|bash|sh|cmake|make|codeagent|pip|tail|head|cp|mkdir|tar)\b/i,
   )?.[1];
   if (!cmd) return "";
   const parts = [cmd];
@@ -556,31 +556,105 @@ function shellSummary(args: string) {
   }
   return parts.join(" ");
 }
+// Match CLI decoration and argument layout, not a list of tool names.
+// Only recognized argument types below may contribute to public summaries.
 const toolRow =
-  /^\s*[▸▾✦✧→●][▸▾✦✧→●\s]*(Bash|Read|Glob|Grep|Write|Edit|Search|Fetch|Task|PowerShell)\b(.*)$/;
-const toolTail =
-  /\s+(?:(?:--|(?:\d+(?:\.\d+)?(?:ms|m|s)\s*)+)\s*)?(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i;
-// Keep the actual command for local matching only. A public summary can be
-// identical for distinct invocations (e.g. two different PowerShell commands).
+  /^\s*([▸▾✦✧→●][▸▾✦✧→●\s]*)([A-Za-z][\w.-]{0,63})(?=\s|\(|$)(.*)$/;
+const toolTime = /\s+(--|(?:\d+(?:\.\d+)?(?:ms|m|s)\s*)+)$/;
+export function parseTool(line: string) {
+  const match = line.match(toolRow);
+  if (!match) return;
+  const [, mark, name, tail] = match;
+  if (
+    /^(?:Thought|Running|Stats|Overview|Messages|SESSION|VERSION|Recalled|Saved)$/i.test(
+      name,
+    )
+  )
+    return;
+  if (
+    !/[✧✦]/.test(mark) &&
+    !/^\s*\(/.test(tail) &&
+    !/^\s*--(?:\s|$)/.test(tail) &&
+    !/^(?:Bash|PowerShell|Read|Write|Edit|Glob|Grep|Search|Fetch|Task)$/.test(
+      name,
+    )
+  )
+    return;
+  const body = tail
+    .replace(/\s+(?:…\s*)?\[(?:Expand|Collapse) Ctrl\+O\].*$/i, "")
+    .trimEnd();
+  const timer = body.match(toolTime);
+  const args = body.slice(0, timer?.index ?? body.length).trim();
+  const duration =
+    timer && timer[1] !== "--" ? timer[1].trim().replace(/\s+/g, " ") : "";
+  const placeholder = !args || /^(?:…|\.\.\.|\(\s*\))$/.test(args);
+  const title = "   ▸ ✦ " + name + (args ? " " + args : "");
+  return {
+    name,
+    args,
+    title,
+    duration,
+    placeholder,
+    pending: timer?.[1] === "--",
+  };
+}
 export function toolPlaceholder(line: string) {
-  const row = line.match(toolRow);
-  if (!row) return false;
-  const tail = row[2].replace(toolTail, "").trim();
-  return (
-    !tail || /^(?:--|…|\.\.\.|(?:\d+(?:\.\d+)?(?:ms|m|s)\s*)+)$/.test(tail)
-  );
+  return !!parseTool(line)?.placeholder;
 }
 export function stableTool(line: string) {
-  const match = line.match(toolRow);
-  if (!match) return;
-  return "   ▸ ✦ " + match[1] + match[2].replace(toolTail, "").trimEnd();
+  return parseTool(line)?.title;
+}
+
+// One slot per visible occurrence, independent of surrounding text redraws.
+// Keep pending calls across short gaps. A new pending row cannot reuse a
+// completed call. Never match by redacted display text.
+export class ToolCalls {
+  private next = 0;
+  private previous: {
+    pending: boolean;
+    key: string;
+    id: number;
+    duration: string;
+    missing: number;
+  }[] = [];
+  frame(lines: string[]) {
+    const pool = this.previous.slice(),
+      current: typeof pool = [];
+    const matched = lines.map((line) => {
+      const t = parseTool(line);
+      if (!t || t.placeholder) return;
+      const key = hash(t.title);
+      const index = pool.findIndex(
+        (p) => p.key === key && !(p.duration && t.pending),
+      );
+      const prior = index < 0 ? undefined : pool.splice(index, 1)[0];
+      const id = prior?.id ?? ++this.next;
+      current.push({
+        key,
+        id,
+        pending: t.pending,
+        duration: t.duration || prior?.duration || "",
+        missing: 0,
+      });
+      return {
+        ...t,
+        id,
+        fresh: !prior,
+        timingChanged: !!t.duration && t.duration !== prior?.duration,
+      };
+    });
+    const newCall = matched.some((t) => t?.fresh);
+    this.previous = current
+      .concat(pool.filter((p) => (p.pending || !newCall) && ++p.missing <= 6))
+      .slice(-150);
+    return matched;
+  }
 }
 export function toolHeader(line: string) {
-  if (toolPlaceholder(line)) return;
-  const match = line.match(toolRow);
-  if (!match) return;
-  const [, name, tail] = match;
-  const args = tail.replace(/^[\s(:："'\x60]+/, "");
+  const tool = parseTool(line);
+  if (!tool || tool.placeholder) return;
+  const { name, duration } = tool;
+  const args = tool.args.replace(/^[\s(:："'`]+/, "");
   let target = "";
   if (name === "Glob") {
     target = args.match(/^([*?./\w-]{1,48})(?=["'\s]|$)/)?.[1] || "";
@@ -592,9 +666,6 @@ export function toolHeader(line: string) {
   } else if (/^(Bash|PowerShell)$/.test(name)) {
     target = shellSummary(args);
   }
-  const duration = tail.match(
-    /\s((?:\d{1,4}m\s+)?\d{1,5}(?:\.\d{1,3})?m?s)\s+\[(?:Expand|Collapse)/,
-  )?.[1];
   return {
     name,
     detail: [name, scrub(target).slice(0, 80), duration]
@@ -666,6 +737,8 @@ export class Activity {
   latest?: Status["latest"];
   private seq = 0;
   private expanded = false;
+  private calls = new ToolCalls();
+  private callSeq = new Map<number, number>();
   private visible: { key: string; seq: number }[] = [];
   capture(lines: string[], allowThought: boolean, now = Date.now()) {
     const events: {
@@ -675,6 +748,7 @@ export class Activity {
       full?: string;
       expanded?: boolean;
     }[] = [];
+    const calls = this.calls.frame(lines);
     let view: ReturnType<typeof thoughtAt> | undefined;
     for (const [i, line] of lines.entries()) {
       if (allowThought && thoughtHeader.test(line)) {
@@ -692,7 +766,7 @@ export class Activity {
       const tool = toolHeader(line);
       if (tool)
         events.push({
-          key: "A:" + hash(stableTool(line)!),
+          key: "A:" + calls[i]!.id,
           detail: tool.detail,
         });
     }
@@ -705,6 +779,10 @@ export class Activity {
       // After the first new event the remaining suffix is new work.
       let cursor = 0;
       const matches = events.map(({ key }) => {
+        if (key.startsWith("A:")) {
+          const seq = this.callSeq.get(Number(key.slice(2)));
+          return seq === undefined ? undefined : { seq, key };
+        }
         while (cursor < prev.length) {
           const prior = prev[cursor++];
           if (
@@ -718,6 +796,8 @@ export class Activity {
       const current = events.map((event, i) => {
         const matched = matches[i];
         const seq = matched?.seq ?? ++this.seq;
+        if (event.key.startsWith("A:"))
+          this.callSeq.set(Number(event.key.slice(2)), seq);
         const old = matched && this.actions.find((a) => a.seq === seq);
         if (!matched)
           this.actions.push({
@@ -746,6 +826,8 @@ export class Activity {
       });
       if (matches.some((m) => !m)) this.visible = current;
       this.actions = this.actions.slice(-100);
+      for (const [id, seq] of this.callSeq)
+        if (seq <= this.seq - 150) this.callSeq.delete(id);
     }
     if (!allowThought) return false;
     if (
