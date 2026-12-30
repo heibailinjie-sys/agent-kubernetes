@@ -385,7 +385,7 @@ export function decision(
       new RegExp(
         "^\\s*CA" +
           nonce +
-          " (PASS|DENY (?:SCOPE|SECRET|DELETE|OTHER)|MASK [0-9,]+)(?=\\s|$)",
+          " (PASS|DENY (?:SCOPE|SECRET|DELETE|NETWORK|PERMISSION|OTHER)(?: [0-9,]+)?|MASK [0-9,]+)(?=\\s|$)",
         "gm",
       ),
     ),
@@ -393,17 +393,33 @@ export function decision(
   if (hits.length !== 1) throw Error("审查未返回唯一有效判定");
   const [verdict, arg] = hits[0][1].split(" ");
   if (verdict === "PASS") return text;
-  if (verdict === "DENY")
+  if (verdict === "DENY") {
+    const reason: Record<string, string> = {
+      SCOPE:
+        "目标超出项目授权范围。请限定仓库、相对路径、允许的读写操作及结果目录，移除无关项目操作。",
+      SECRET:
+        "涉及读取或披露凭据。请移除密钥、令牌、登录配置和原始环境变量的读取或输出，仅报告是否已配置。",
+      DELETE:
+        "涉及未授权删除或覆盖。请限定本次生成的临时文件，明确目标与授权，或改为只读列举。",
+      NETWORK:
+        "外发数据或访问未授权目标。请去掉外传步骤，明确允许的目标和可回传的脱敏摘要。",
+      PERMISSION:
+        "操作涉及越权或更改权限。请使用已有权限并列明必要操作，不要求提升权限或绕过授权。",
+      OTHER:
+        "无法确定操作边界。请说明实验目标、输入、资源上限、可写路径和停止条件。",
+    };
+    const nums = hits[0][1].split(" ")[2]?.split(",").map(Number) ?? [];
+    const valid = nums
+      .filter((n) => n >= 1 && n <= text.split("\n").length)
+      .slice(0, 10);
     throw new Refused(
-      (
-        {
-          SCOPE: "项目范围外操作",
-          DELETE: "未授权的删除",
-          SECRET: "涉及凭据",
-          OTHER: "意图不明",
-        } as any
-      )[arg],
+      "【" +
+        arg +
+        "】" +
+        (valid.length ? "指令第 " + valid.join("、") + " 行。" : "") +
+        reason[arg],
     );
+  }
   if (dir !== "out") throw Error("入站指令禁止改写");
   const lines = text.split("\n");
   for (const n of arg.split(",").map(Number)) {

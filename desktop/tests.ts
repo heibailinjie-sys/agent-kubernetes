@@ -1014,87 +1014,94 @@ test("controls require original author, exact syntax and an unedited comment", (
   ])
     assert.equal(controlCommand({ ...comment, body }, "test"), undefined);
 });
-test(
-  "live worker double Esc without an English hint, confirmed pause and same-session correction via mock GitHub",
-  { skip: process.platform === "win32", timeout: 22000 },
-  async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ak-control-"));
-    const entry = join(dir, "fixture");
-    writeFileSync(
-      entry,
-      `#!/usr/bin/env node
+for (const simple of [false, true])
+  test(
+    simple
+      ? "原 Issue 暂停后只发继续指令，保留原进程和目录"
+      : "live worker double Esc without an English hint, confirmed pause and same-session correction via mock GitHub",
+    { skip: process.platform === "win32", timeout: 22000 },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "ak-control-"));
+      const follow = simple
+        ? { ...comment, body: "## CodeAgent continue v1" }
+        : comment;
+      const entry = join(dir, "fixture");
+      writeFileSync(
+        entry,
+        `#!/usr/bin/env node
  process.stdin.setRawMode(true);
  function draw(t){process.stdout.write('\\x1b[2J\\x1b[H'+t+'\\r\\n│ > Anything I can assist you with?\\r\\n│ (Cycle shift+tab) | test | Agent: Standard')}
  draw("hello");
  let esc=0,buf="",first=0;
  process.stdin.on("data",x=>{
-  if(x.length===1&&x[0]===27){if(++esc===1)first=Date.now();else if(esc===2 && Date.now()-first>=900)draw("⊘ Interrupted after 2s");return;}
+  if(x.length===1&&x[0]===27){if(++esc===1)first=Date.now();else if(esc===2 && Date.now()-first>=900)draw(${simple ? '"ready"' : '"⊘ Interrupted after 2s"'});return;}
   buf+=x;
   if(!buf.endsWith("\\r"))return;
   if(!esc)draw(" Running… (1s)\\r\\n Interrupt esc");
-  else if(esc===2&&buf.includes("read README only")){
-   const dir=JSON.parse(buf.split("新输出目录 ")[1].split("。原项目范围")[0]);
+  else if(esc===2&&buf.includes(${simple ? '"从暂停处继续"' : '"read README only"'})){
+   const dir=${simple ? JSON.stringify(dir) : 'JSON.parse(buf.split("新输出目录 ")[1].split("。原项目范围")[0])'};
    require("fs").writeFileSync(dir+"/final.md","corrected");
    draw("❖ Worked for 1s");
   }
   buf="";
  });
  `,
-      { mode: 0o755 },
-    );
-    const actor = new Agent(metadata("worker", 3, "demo", dir), () => {});
-    const messages: string[] = [];
-    const comments: any[] = [
-      { ...comment, id: 43, body: "## CodeAgent pause v1" },
-    ];
-    const b = new Bridge(
-      { ...cfg, project: dir, poll: 0.2 },
-      "",
-      dir,
-      { ...sys, find: () => actor },
-      async (u, opt) => {
-        if (opt?.method === "POST") {
-          const obj = JSON.parse(String(opt.body));
-          messages.push(obj.body);
-          if (messages.length === 1) comments.push(comment);
-          return Response.json(obj);
-        }
-        if (opt?.method === "PATCH") return Response.json({ state: "closed" });
-        if (String(u).endsWith("/comments/44")) return Response.json(comment);
-        return Response.json(
-          String(u).includes("comments")
-            ? comments
-            : { ...issue, comments: comments.length },
-        );
-      },
-    );
-    let reviews: string[] = [];
-    b.review = async (n, d, t) => {
-      reviews.push(d);
-      return t;
-    };
-    try {
-      await actor.connect(entry);
-      await actor.submit("initial", AbortSignal.timeout(6000));
-      b.queue.save(3, {
-        phase: "active",
-        run: uid(),
-        started: Date.now(),
-        id: actor.meta.id,
-        folder: dir,
-      });
-      await b.execute(3, "v1");
-      assert.match(messages[0], /已暂停/);
-      assert.match(messages[1], /已在原会话/);
-      assert.match(messages[2], /^corrected/);
-      assert.deepEqual(reviews, ["in", "out"]);
-    } finally {
-      actor.stop();
-      b.queue.db.close();
-      rmSync(dir, { recursive: true });
-    }
-  },
-);
+        { mode: 0o755 },
+      );
+      const actor = new Agent(metadata("worker", 3, "demo", dir), () => {});
+      const messages: string[] = [];
+      const comments: any[] = [
+        { ...comment, id: 43, body: "## CodeAgent pause v1" },
+      ];
+      const b = new Bridge(
+        { ...cfg, project: dir, poll: 0.2 },
+        "",
+        dir,
+        { ...sys, find: () => actor },
+        async (u, opt) => {
+          if (opt?.method === "POST") {
+            const obj = JSON.parse(String(opt.body));
+            messages.push(obj.body);
+            if (messages.length === 1) comments.push(follow);
+            return Response.json(obj);
+          }
+          if (opt?.method === "PATCH")
+            return Response.json({ state: "closed" });
+          if (String(u).endsWith("/comments/44")) return Response.json(follow);
+          return Response.json(
+            String(u).includes("comments")
+              ? comments
+              : { ...issue, comments: comments.length },
+          );
+        },
+      );
+      let reviews: string[] = [];
+      b.review = async (n, d, t) => {
+        reviews.push(d);
+        return t;
+      };
+      try {
+        await actor.connect(entry);
+        await actor.submit("initial", AbortSignal.timeout(6000));
+        b.queue.save(3, {
+          phase: "active",
+          run: uid(),
+          started: Date.now(),
+          id: actor.meta.id,
+          folder: dir,
+        });
+        await b.execute(3, "v1");
+        assert.match(messages[0], /已暂停/);
+        assert.match(messages[1], /已在原会话/);
+        assert.match(messages[2], /^corrected/);
+        assert.deepEqual(reviews, simple ? ["out"] : ["in", "out"]);
+      } finally {
+        actor.stop();
+        b.queue.db.close();
+        rmSync(dir, { recursive: true });
+      }
+    },
+  );
 test("failed heartbeat keeps export disabled and shutdown closes the status issue", async () => {
   const dir = mkdtempSync(join(tmpdir(), "ak-no-pulse-"));
   const user = { login: "listener" };
@@ -2228,6 +2235,7 @@ import {
   Transcript,
   listHistory,
 } from "./history";
+import { historyPage } from "./history";
 import { readFileSync as readTranscript } from "node:fs";
 import { resumePrompt } from "./bridge";
 import { sessionArgs } from "./codeagent";
@@ -2260,7 +2268,7 @@ test("历史会话 · 侧栏跨行、参数校验、长记录、脱敏和重启�
     a.data("word=hidden\n");
     for (let i = 0; i < 2100; i++) a.data("x".repeat(1000) + "\n");
     a.observe(exampleID);
-    a.data("末尾");
+    a.data("中文输出".repeat(80000) + "末尾");
     a.finish(true);
     const saved = listHistory(dir);
     assert.equal(saved[0].confirmed, true);
@@ -2271,6 +2279,14 @@ test("历史会话 · 侧栏跨行、参数校验、长记录、脱敏和重启�
       log.includes("首次输出") && log.includes("末尾") && log.length > 2000000,
     );
     assert.doesNotMatch(log, /hidden|\x1b/);
+    let output = "",
+      offset: number | null = 0;
+    while (offset !== null) {
+      const page = await historyPage(dir, meta.id, offset);
+      output += page.text;
+      offset = page.next;
+    }
+    assert.equal(output === log, true);
     assert.throws(() => historyPath(dir, "../test"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -2428,3 +2444,143 @@ test(
     }
   },
 );
+test("审查故障自动重试，入站拒绝仅报告安全原因与行号，出站拒绝只遮盖该段", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-retry-"));
+  let attempts = 0;
+  const b = new Bridge(cfg, "", dir, {
+    ...sys,
+    start: async () => {
+      attempts++;
+      if (attempts === 1) throw Error("private error");
+      const a = new Agent(metadata("review", 0, "review", dir), () => {});
+      a.submit = async (t) => {
+        a.state.phase = "done";
+        a.screen =
+          "CA" +
+          t.match(/编号 ([a-f0-9]+)/)![1] +
+          " " +
+          (attempts === 2
+            ? "DENY SECRET 2"
+            : attempts === 3
+              ? "MASK 2"
+              : "DENY OTHER");
+      };
+      return a;
+    },
+  });
+  try {
+    const signal = AbortSignal.timeout(6000);
+    await assert.rejects(
+      b.review(3, "in", "one\nprivate", signal),
+      (e) =>
+        e instanceof Error &&
+        /SECRET.*2 行.*凭据/.test(e.message) &&
+        !e.message.includes("private"),
+    );
+    assert.equal(attempts, 2);
+    assert.equal(
+      await b.review(3, "out", "ok\nprivate\nok", signal),
+      "ok\n[已脱敏]\nok",
+    );
+    assert.match(
+      await b.review(3, "out", "private", signal),
+      /^\[出站审查拒绝/,
+    );
+    assert.equal(attempts, 4);
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+test(
+  "手动与执行会话均可本地暂停并在同一 PID 恢复",
+  { skip: process.platform === "win32", timeout: 18000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-local-pause-"));
+    try {
+      const entry = join(dir, "fixture");
+      writeFileSync(
+        entry,
+        [
+          "#!/usr/bin/env node",
+          "process.stdin.setRawMode(true);",
+          "function draw(t){process.stdout.write('\\x1b[2J\\x1b[H'+t+'\\r\\n│ > Anything I can assist you with?\\r\\n│ (Cycle shift+tab) | test | Agent: Standard')}",
+          "draw(' Running…');process.stdin.on('data',x=>{if(x.length===1&&x[0]===27)draw('ready');else if(x.includes(13))draw(' Running…')})",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      for (const role of ["manual", "worker"] as const) {
+        const actor = new Agent(metadata(role, 0, "fixture", dir), () => {});
+        try {
+          await actor.connect(entry);
+          for (let i = 0; i < 30 && actor.state.phase !== "running"; i++)
+            await sleep(100);
+          assert.equal(actor.state.phase, "running");
+          const pid = actor.state.pid;
+          assert(await actor.localControl("pause"));
+          assert.equal(actor.state.phase, "interrupted");
+          assert(await actor.localControl("continue"));
+          assert.equal(actor.state.pid, pid);
+          assert.equal(actor.state.phase, "running");
+          assert(!actor.closed);
+        } finally {
+          actor.stop();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test("连续故障只重试审查，出站遮盖，入站保留原单且无原文", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-exhaust-"));
+  let count = 0;
+  const posts: string[] = [];
+  const b = new Bridge(
+    cfg,
+    "",
+    dir,
+    {
+      ...sys,
+      start: async (role) => {
+        assert.equal(role, "review");
+        count++;
+        throw Error("private diagnostic");
+      },
+    },
+    async (u, opt) => {
+      if (opt?.method === "POST") {
+        const obj = JSON.parse(String(opt.body));
+        posts.push(obj.body);
+        return Response.json(obj);
+      }
+      return Response.json(String(u).includes("comments") ? [] : issue);
+    },
+  );
+  try {
+    const hidden = await b.review(
+      3,
+      "out",
+      "private-output",
+      AbortSignal.timeout(6000),
+    );
+    assert.match(hidden, /执行失败.*3 次.*遮盖/);
+    assert.doesNotMatch(hidden, /private/);
+    assert.equal(count, 3);
+    b.queue.add([], cfg);
+    b.queue.add([issue], cfg);
+    await b.execute(3, "v1");
+    assert.equal(count, 6);
+    assert.equal(posts.length, 1);
+    assert.match(posts[0], /执行故障.*3 次/);
+    assert.doesNotMatch(posts[0], /private|read README/);
+    assert.equal(
+      b.queue.db.prepare("SELECT status FROM jobs WHERE n=3").get()?.status,
+      "blocked",
+    );
+  } finally {
+    b.queue.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

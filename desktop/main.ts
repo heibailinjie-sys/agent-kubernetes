@@ -1,4 +1,4 @@
-import { listHistory, loadRecord, historyPath, uuidPattern } from "./history";
+import { listHistory, loadRecord, historyPage, uuidPattern } from "./history";
 import {
   endpoint,
   Endpoint,
@@ -11,7 +11,6 @@ import { uid, hash } from "./core";
 import { installation } from "./codeagent";
 import {
   app,
-  shell,
   net,
   BrowserWindow,
   dialog,
@@ -106,6 +105,7 @@ function remember() {
   );
 }
 function open(key: string) {
+  const archived = key.startsWith("history:");
   const terminal = agents.get(key);
   if (terminal && !terminal.state.pid)
     throw Error("终端正在启动，请等待连接成功。");
@@ -126,7 +126,9 @@ function open(key: string) {
         ? key === settingsPrefix + "new"
           ? "新增 Agent"
           : "Agent 设置"
-        : agents.get(key)?.meta.title,
+        : archived
+          ? "历史会话"
+          : agents.get(key)?.meta.title,
     width: prefs ? 770 : main ? 1190 : 1390,
     height: prefs ? 850 : 840,
     minWidth: prefs ? 610 : 850,
@@ -149,7 +151,7 @@ function open(key: string) {
   w.on("closed", () => windows.delete(key));
   const show = () => {
     if (w.isDestroyed()) return;
-    if (terminal) w.maximize();
+    if (terminal || archived) w.maximize();
     w.show();
   };
   let failed = false;
@@ -453,34 +455,12 @@ function setup() {
         };
       if (op === "history") {
         if (!existsSync(archiveDir)) return [];
-        return listHistory(archiveDir)
-          .filter((h) => !agents.has(h.id) || agents.get(h.id)?.closed)
-          .map((h) => ({
-            ...h,
-            canResume:
-              !!h.confirmed &&
-              !!h.session &&
-              h.role !== "review" &&
-              profiles.some(
-                (p) => p.id === h.profile && binding(p) === h.binding,
-              ),
-          }));
-      }
-      if (op === "readHistory" || op === "resume") {
-        const h = loadRecord(archiveDir, arg);
-        if (op === "readHistory") {
-          const err = await shell.openPath(historyPath(archiveDir, h.id));
-          if (err) throw Error("无法打开 TXT，请检查默认文本编辑器");
-          return;
-        }
-        const p = getProfile(h.profile!);
-        await system(p).start(
-          "manual",
-          h.issue,
-          "人工续做 · " + new Date(h.created).toLocaleString(),
-          h.cwd,
-          h.id,
+        return listHistory(archiveDir).filter(
+          (h) => !agents.has(h.id) || agents.get(h.id)?.closed,
         );
+      }
+      if (op === "readHistory") {
+        open("history:" + loadRecord(archiveDir, arg).id);
         return;
       }
       if (op === "open") {
@@ -716,6 +696,38 @@ function setup() {
         }
       }
     }
+    if (key.startsWith("history:")) {
+      const id = key.slice(8),
+        h = loadRecord(archiveDir, id);
+      if (op === "archiveInfo")
+        return {
+          ...h,
+          canResume:
+            !!h.confirmed &&
+            !!h.session &&
+            h.role !== "review" &&
+            profiles.some(
+              (p) => p.id === h.profile && binding(p) === h.binding,
+            ),
+        };
+      if (op === "archivePage") return historyPage(archiveDir, id, arg);
+      if (op === "resume") {
+        await system(getProfile(h.profile!)).start(
+          "manual",
+          h.issue,
+          "人工续做 · " + new Date(h.created).toLocaleString(),
+          h.cwd,
+          h.id,
+        );
+        return;
+      }
+      if (op === "maximize") {
+        if (w.isMaximized()) w.unmaximize();
+        else w.maximize();
+        return;
+      }
+      throw Error("历史会话仅可查看或续做");
+    }
     const a = agents.get(key);
     if (!a) throw Error("会话已结束");
     if (op === "maximize") {
@@ -734,6 +746,12 @@ function setup() {
     ) {
       if (a.meta.role === "review") throw Error("审查窗口仅可观察");
       a.send(arg);
+      return;
+    }
+    if (op === "pause" || op === "continue") {
+      if (a.closed || a.meta.role === "review") throw Error("会话不可控制");
+      const ok = await a.localControl(op);
+      if (!ok) throw Error("未确认操作，请核对终端状态。未结束会话。");
       return;
     }
     if (op === "stop") {

@@ -181,3 +181,24 @@ export class Transcript {
     this.save();
   }
 }
+
+// Read one bounded UTF-8 page. Offsets point to byte boundaries, even in CJK output.
+export async function historyPage(dir: string, id: string, offset: number) {
+  const { open } = await import("node:fs/promises");
+  loadRecord(dir, id);
+  if (!Number.isSafeInteger(offset) || offset < 0) throw Error("无效位置");
+  const file = await open(historyPath(dir, id), "r");
+  try {
+    const size = (await file.stat()).size,
+      buffer = Buffer.alloc(256 * 1024 + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, offset);
+    let end = Math.min(buffer.length - 1, bytesRead);
+    while (end < bytesRead && end > 0 && (buffer[end] & 192) === 128) end--;
+    return {
+      text: buffer.toString("utf8", 0, end),
+      next: offset + end < size && end ? offset + end : null,
+    };
+  } finally {
+    await file.close();
+  }
+}

@@ -789,11 +789,8 @@ body:has(#guide[open]) {
 .session-view .darkbar { flex-wrap: wrap; }
 .session-view #model { max-width: 40%; }
 
-.archive { margin-top: 18px; padding: 14px 18px; }
-.archive summary { cursor:pointer; font-size:16px; font-weight:600; }
-.archive > .row { margin:14px 0; }
-#historySearch { width:300px; }
-#historyRows { max-height:390px; overflow:auto; }
-.past { padding:12px 0; border-top:1px solid #e5eaf2; }
-.past small { display:block; margin-top:4px; overflow-wrap:anywhere; }
-.past button { flex-shrink:0; }
+
+#historySearch { width:220px; }
+#pause[hidden]{display:none}
+#screen.transcript{white-space:pre-wrap;overflow-wrap:anywhere;color:#e1e9f8;font:15px/1.55 Consolas,monospace;overflow:auto;user-select:text;margin:0;}
+#archivePages {gap:8px}

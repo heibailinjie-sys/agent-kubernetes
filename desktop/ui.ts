@@ -64,7 +64,13 @@ function badge(a: any) {
           ? "purple"
           : "amber") +
     '">' +
-    esc(a.closed ? "已退出" : a.label) +
+    esc(
+      a.closed
+        ? a.confirmed === false || !a.ended
+          ? "退出未确认"
+          : "已退出"
+        : a.label,
+    ) +
     "</span>"
   );
 }
@@ -86,49 +92,13 @@ function home() {
   <div class="content"><div class="row"><h2>已注册 Agent</h2><span id="total" class="count"></span><span class="push"></span><button id="startAll" hidden>全部开始监听</button><button class="primary" id="add">${icon("plus")} 新增 Agent</button></div>
   <div id="targets"></div>
   <div class="sectionTitle row"><h1>Agent 会话</h1><span class="count" id="count"></span>
- <div class="tabs push"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="manual">人工控制</button></div></div>
- <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>已启动</span><span></span></div><div id="rows"></div></section>
- <details class="panel archive" id="archive"><summary>历史会话 <span class="count" id="archiveCount"></span></summary>
- <div class="row"><input id="historySearch" placeholder="搜索标题、Issue、目录或会话 ID" aria-label="搜索历史会话"><small>查看 TXT 不会启动 CodeAgent。人工续做不向 GitHub 回帖。</small><button id="reloadHistory">刷新</button></div><div id="historyRows"></div></details>
+ <input class="push" id="historySearch" placeholder="搜索会话、Issue 或目录" aria-label="搜索会话"><div class="tabs"><button data-filter="all" class="sel">全部</button><button data-filter="running">运行中</button><button data-filter="history">历史会话</button></div></div>
+ <section class="panel"><div class="cols"><span>会话名称</span><span>类型</span><span>状态</span><span>模型</span><span>时长</span><span></span></div><div id="rows"></div></section>
  <section class="panel events"><h2 class="row">${icon("time")}活动记录</h2><div id="events"></div></section></div>`;
   let records: any[] = [],
     seenRevision = -1;
-  function drawHistory() {
-    const query = (el("historySearch") as HTMLInputElement).value
-      .toLowerCase()
-      .trim();
-    el("archiveCount").textContent = String(records.length);
-    el("historyRows").innerHTML =
-      records
-        .filter((h) =>
-          [h.title, h.cwd, h.repo, h.session]
-            .join(" ")
-            .toLowerCase()
-            .includes(query),
-        )
-        .map(
-          (h) =>
-            `<div class="row past"><div class="slim"><b class="cut" title="${esc(h.cwd)}">${esc(h.title)}</b><small>${esc(new Date(h.created).toLocaleString())} · ${roleName(h.role)} · ${h.confirmed ? "已退出" : "退出未确认"} · ${esc(h.session || "未识别会话 ID")}</small></div><span class="push"></span><button data-history="${esc(h.id)}" data-action="readHistory">查看 TXT</button><button data-history="${esc(h.id)}" data-action="resume" ${h.canResume ? "" : 'disabled title="需要已确认退出、识别到 ID 且原配置匹配的执行或手动会话"'}>人工续做</button></div>`,
-        )
-        .join("") || "<p>暂无匹配的历史会话</p>";
-  }
-  async function reload() {
-    records = await req("history");
-    drawHistory();
-  }
-  el("reloadHistory").onclick = reload;
-  el("historySearch").oninput = drawHistory;
-  el("historyRows").onclick = async (e) => {
-    const b = (e.target as HTMLElement).closest<HTMLButtonElement>(
-      "button[data-history]",
-    );
-    if (!b || b.disabled) return;
-    b.disabled = true;
-    try {
-      await req(b.dataset.action!, b.dataset.history);
-    } finally {
-      b.disabled = false;
-    }
+  el("historySearch").oninput = () => {
+    if (last) render(last);
   };
   let filter = "all",
     last: any;
@@ -167,6 +137,10 @@ function home() {
         <button type="button" id="copyTest">复制测试指令</button> <span class="sub" role="status" id="copyResult"></span></li>
     </ol>
     <p class="guide-success"><b>如何确认跑通了？</b>打开 GPT 返回的 Issue 链接，确认标题带有目标标记，并看到 Agent 在同一张 Issue 下回复文件标题或说明文件不存在。</p>
+    <details><summary>如何暂停、继续或回看会话？</summary>
+      <p>打开运行中的会话，点「暂停」，等状态变成「已暂停」后点「继续执行」。暂停保留进程，终止才会退出。暂停不会撤销已执行的命令，也不保证外部服务停止。</p>
+      <p>会话结束后仍在「全部」中，切到「历史会话」可单独筛选。点开记录只读查看输出，点击「人工续做」才会按原配置启动 CodeAgent。</p>
+    </details>
     <details><summary>只想手动使用 CodeAgent？</summary>
       <p>完成登录后，新增 Agent 并配置运行环境和项目目录。保存后点击齿轮旁的命令行图标即可启动手动会话，无需配置 GitHub 或开启监听。</p>
     </details>
@@ -260,7 +234,8 @@ function home() {
   );
   el("rows").onclick = (e) => {
     const b = (e.target as Element).closest("button");
-    if (b?.dataset.id) req("open", b.dataset.id);
+    if (b?.dataset.id)
+      req(b.dataset.past ? "readHistory" : "open", b.dataset.id);
   };
   function render(snapshot: any) {
     if (!snapshot) return;
@@ -305,25 +280,37 @@ function home() {
       el("targets").innerHTML = targets;
       el("targets").dataset.rendered = targets;
     }
-    const sorted = d.agents.sort(
-      (a: any, b: any) =>
-        Number(b.phase === "running") - Number(a.phase === "running") ||
-        b.created - a.created,
-    );
+    const query = (el("historySearch") as HTMLInputElement).value
+      .trim()
+      .toLowerCase();
+    const active = d.agents
+      .slice()
+      .sort(
+        (a: any, b: any) =>
+          Number(b.phase === "running") - Number(a.phase === "running") ||
+          b.created - a.created,
+      );
+    const past = records
+      .filter((h) => !active.some((a: any) => a.id === h.id))
+      .map((h) => ({ ...h, closed: true }));
     el("count").textContent =
-      sorted.length +
-      " 个活跃  ·  " +
-      sorted.filter((a: any) => a.phase === "running").length +
-      " 个运行中";
-    const rows = sorted.filter(
-      (a: any) =>
-        filter === "all" ||
-        (filter === "manual" ? a.manual : a.phase === "running"),
+      active.length + " 个活跃 · " + past.length + " 个历史";
+    const rows = (
+      filter === "history"
+        ? past
+        : filter === "running"
+          ? active.filter((a: any) => a.phase === "running")
+          : [...active, ...past]
+    ).filter((a: any) =>
+      [a.title, a.cwd, a.repo, a.session]
+        .join(" ")
+        .toLowerCase()
+        .includes(query),
     );
     const html =
       rows
         .map((a: any) => {
-          const secs = Math.floor((Date.now() - a.created) / 1000);
+          const secs = Math.floor(((a.ended ?? Date.now()) - a.created) / 1000);
           const duration = [
             Math.floor(secs / 3600),
             Math.floor(secs / 60) % 60,
@@ -331,10 +318,10 @@ function home() {
           ]
             .map((x) => ("0" + x).slice(-2))
             .join(":");
-          return `<button data-id="${esc(a.id)}" class="item ${a.phase === "running" ? "busy" : ""}"><span class="row slim"><span class="sq">${icon(a.role === "review" ? "shield" : "terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>PID ${a.pid || "…"} · ${a.manual ? "人工控制" : a.role === "review" ? "只读" : "程序控制"}</small></span></span><span>${roleName(a.role)}</span><span>${badge(a)}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${duration}</time>${icon("arrow")}</button>`;
+          return `<button data-past="${a.closed ? "yes" : ""}" data-id="${esc(a.id)}" class="item ${a.phase === "running" ? "busy" : ""}"><span class="row slim"><span class="sq">${icon(a.role === "review" ? "shield" : "terminal")}</span><span class="slim"><b class="cut" title="${esc(a.title)}">${esc(a.title)}</b><small>${a.closed ? esc(new Date(a.created).toLocaleString()) + " · 历史会话" : "PID " + a.pid + " · " + (a.manual ? "人工控制" : a.role === "review" ? "只读" : "程序控制")}</small></span></span><span>${roleName(a.role)}</span><span>${badge(a)}</span><span class="cut" title="${esc(a.model)}">${esc(a.model || "—")}</span><time>${a.closed && !a.ended ? "—" : duration}</time>${icon("arrow")}</button>`;
         })
         .join("") ||
-      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "all" ? "暂无活跃会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
+      `<div class="empty"><div class="sq">${icon("terminal", 23)}</div><h2>${filter === "history" ? "暂无匹配的历史会话" : "没有符合条件的会话"}</h2><p>${!d.profiles.length ? "点击上方「新增 Agent」，选择 Windows 本机或 Linux 容器。" : !d.project ? "请在 Agent 对应行配置项目目录。" : d.watch ? "收到匹配的 Issue 后，执行与审查会话会在这里显示。" : "点击「开始监听」接收 GitHub 任务，或用齿轮旁的命令行图标新建会话。"}</p></div>`;
     if (el("rows").innerHTML !== html && !el("rows").matches(":active"))
       el("rows").innerHTML = html;
     el("events").innerHTML = events(d.logs) || "<small>暂无活动</small>";
@@ -351,7 +338,8 @@ function home() {
       seenRevision !== state.historyRevision
     ) {
       seenRevision = state.historyRevision;
-      await reload();
+      records = await req("history");
+      if (current === revision) render(last);
     }
   }
   update();
@@ -418,7 +406,7 @@ async function preferences() {
     ],
     review_timeout: [
       "审查超时（秒）",
-      "每次独立审查最多等待的秒数，范围为 5 到 600。此项不限制实验运行时间。",
+      "每次独立审查最多等待的秒数，范围为 5 到 600。执行故障会额外重试两次，策略拒绝不重试。此项不限制实验运行时间。",
       "45",
     ],
     prompt_in: [
@@ -817,7 +805,7 @@ async function preferences() {
 async function terminalWindow() {
   content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 class="cut" id="title"></h2><small id="pid"></small></div><div class="push" id="phase"></div><label class="check sub"><input type="checkbox" id="history">含回滚历史</label><button id="export">${icon("download")} 导出文本</button></header>
  <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span id="model"></span><span class="push" id="dims"></span></div><div id="screen"></div><form class="row compose"><input id="prompt" placeholder="请输入单行指令"><button class="primary" id="send">发送 ↵</button></form><div class="sub note" id="hint"></div></section>
- <aside class="panel"><div class="block"><h2>会话控制</h2><p id="mode"></p><button id="toggle" class="primary"></button><button id="esc">发送 Esc</button><button class="danger" id="end">结束会话</button></div>
+ <aside class="panel"><div class="block"><h2>会话控制</h2><p id="mode"></p><button id="toggle" class="primary"></button><button id="pause">暂停</button><button id="esc">发送 Esc</button><button class="danger" id="end">结束会话</button></div>
  <div class="block"><h2>会话信息</h2><p class="wrap" id="metrics"></p><small>工作目录</small><p id="cwd"></p></div><div class="block"><h2>状态变化</h2><p id="changes" class="wrap"></p></div></aside></div>`;
   const term = new Terminal({
     fontFamily: 'Consolas, "Liberation Mono", monospace',
@@ -842,6 +830,18 @@ async function terminalWindow() {
   const input = (op: string, other = {}) => req("input", { op, ...other });
   const key = (text: string) => input("key", { text });
   const prompt = el("prompt") as HTMLInputElement;
+  let controlling = false;
+  el("pause").onclick = async () => {
+    if (controlling) return;
+    controlling = true;
+    (el("pause") as HTMLButtonElement).disabled = true;
+    try {
+      await req(state.phase === "interrupted" ? "continue" : "pause");
+    } finally {
+      controlling = false;
+      render(state);
+    }
+  };
   function render(s: any) {
     state = s;
     el("title").textContent = s.title;
@@ -860,6 +860,11 @@ async function terminalWindow() {
           : "程序控制";
     el("toggle").textContent = write ? "交还程序" : "人工接管";
     (el("toggle") as HTMLButtonElement).disabled = review || s.closed;
+    const pause = el("pause") as HTMLButtonElement;
+    pause.hidden = review || s.closed;
+    pause.disabled =
+      !!controlling || !["interrupted", "running"].includes(s.phase);
+    pause.textContent = s.phase === "interrupted" ? "继续执行" : "暂停";
     el("end").style.display = s.closed ? "none" : "flex";
     el("end").textContent =
       s.role === "manual" ? "结束会话" : "人工停止任务 #" + s.issue;
@@ -1045,10 +1050,80 @@ async function terminalWindow() {
     }
   };
 }
-if (route.startsWith("settings:")) void preferences();
+if (route.startsWith("history:")) void historyWindow();
+else if (route.startsWith("settings:")) void preferences();
 else if (route === "home") home();
 else
   void terminalWindow().then(
     () => desk.sessionReady(true),
     () => desk.sessionReady(false),
   );
+
+async function historyWindow() {
+  content.classList.add("session-view");
+  content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 id="title" class="cut">历史会话</h2><small id="pid"></small></div><span class="push pill">只读回看</span></header>
+  <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span>历史终端输出</span><div class="push term-zoom"><button id="smaller">−</button><span id="point"></span><button id="larger">+</button><button id="maximize">⛶ 最大化 / 还原</button></div></div>
+  <pre tabindex="0" class="transcript" id="screen">正在读取…</pre>
+  <div class="row note" id="archivePages"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button><small>仅显示本地保存的输出</small></div></section>
+  <aside class="panel"><div class="block"><h2>会话控制</h2><button class="primary" id="resume" disabled>人工续做</button><p class="wrap" id="why"></p></div><div class="block"><h2>会话信息</h2><p id="time" class="wrap"></p><small>工作目录</small><p class="wrap" id="cwd"></p><small>会话 ID</small><p class="wrap" id="sid"></p></div></aside></div>`;
+  const screen = el("screen"),
+    button = (id: string) => el(id) as HTMLButtonElement;
+  let size = 15;
+  function resize(n: number) {
+    size = Math.max(8, Math.min(28, size + n));
+    screen.style.fontSize = size + "px";
+    el("point").textContent = size + " px";
+  }
+  resize(0);
+  el("smaller").onclick = () => resize(-1);
+  el("larger").onclick = () => resize(1);
+  el("maximize").onclick = () => req("maximize");
+  const offsets = [0];
+  let page = 0;
+  async function show(index: number) {
+    button("prev").disabled = button("next").disabled = true;
+    try {
+      const data = await req("archivePage", offsets[index]);
+      screen.textContent = data.text || "没有终端输出";
+      screen.scrollTop = 0;
+      page = index;
+      el("page").textContent = "第 " + (index + 1) + " 页";
+      if (data.next !== null) offsets[index + 1] = data.next;
+    } finally {
+      button("prev").disabled = page === 0;
+      button("next").disabled = offsets[page + 1] === undefined;
+    }
+  }
+  button("prev").onclick = () => show(page - 1);
+  button("next").onclick = () => show(page + 1);
+  try {
+    const h = await req("archiveInfo");
+    el("title").textContent = h.title;
+    el("pid").textContent =
+      roleName(h.role) + " · " + (h.confirmed ? "已退出" : "退出未确认");
+    el("time").textContent =
+      new Date(h.created).toLocaleString() +
+      "\n至 " +
+      (h.ended ? new Date(h.ended).toLocaleString() : "未知");
+    el("cwd").textContent = h.cwd;
+    el("sid").textContent = h.session || "未识别";
+    button("resume").disabled = !h.canResume;
+    el("why").textContent = h.canResume
+      ? "按原配置启动 CodeAgent，不向 Issue 回帖。"
+      : h.role === "review"
+        ? "独立审查仅供查看。"
+        : "续做需要确认退出、识别会话 ID 且原配置匹配。";
+    el("resume").onclick = async () => {
+      button("resume").disabled = true;
+      try {
+        await req("resume");
+      } finally {
+        button("resume").disabled = false;
+      }
+    };
+    await show(0);
+  } catch (e) {
+    screen.textContent = "无法读取历史记录，请检查文件是否仍存在。";
+    throw e;
+  }
+}

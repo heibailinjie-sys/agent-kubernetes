@@ -193,37 +193,61 @@ export class Agent {
   stop() {
     if (!this.closed && this.socket?.writable) this.send({ op: "stop" });
   }
-  async pauseForControl(signal: AbortSignal) {
-    if (this.state.manual || this.closed) return false;
+  private localBusy = false;
+  async localControl(op: "pause" | "continue") {
+    if (this.localBusy || this.meta.role === "review" || this.closed)
+      return false;
+    this.localBusy = true;
+    try {
+      const signal = AbortSignal.timeout(15000);
+      if (op === "pause") return await this.pauseForControl(signal, true);
+      if (
+        this.state.phase !== "interrupted" ||
+        !(await this.pauseForControl(signal, true))
+      )
+        return false;
+      return await this.correct(
+        "从暂停处继续上一项任务，遵循原指令、授权和输出目录。先核实已有结果，不重复已完成的操作。",
+        signal,
+        true,
+      );
+    } finally {
+      this.localBusy = false;
+    }
+  }
+  async pauseForControl(signal: AbortSignal, local = false) {
+    if ((!local && (this.state.manual || this.localBusy)) || this.closed)
+      return false;
     if (this.state.phase === "running") {
-      this.send({ op: "pause" });
+      this.send({ op: "pause", local });
       await sleep(1000);
     }
     const until = Date.now() + 8000;
     while (Date.now() < until) {
       signal.throwIfAborted();
       const state = this.state;
-      if (this.closed || state.manual || state.phase === "done") return false;
+      if (this.closed || (!local && state.manual) || state.phase === "done")
+        return false;
       if (state.phase === "interrupted" && state.ready) return true;
       await sleep(120);
     }
     return false;
   }
-  async correct(text: string, signal: AbortSignal) {
+  async correct(text: string, signal: AbortSignal, local = false) {
     signal.throwIfAborted();
     if (
       this.closed ||
-      this.state.manual ||
+      (!local && (this.state.manual || this.localBusy)) ||
       this.state.phase !== "interrupted" ||
       !this.state.ready
     )
       return false;
-    this.send({ op: "dispatch", correction: true, text });
+    this.send({ op: "dispatch", correction: true, text, local });
     const until = Date.now() + 10000;
     while (Date.now() < until) {
       await sleep(150);
       signal.throwIfAborted();
-      if (this.closed || this.state.manual) return false;
+      if (this.closed || (!local && this.state.manual)) return false;
       if (["running", "done"].includes(this.state.phase)) return true;
     }
     return false;

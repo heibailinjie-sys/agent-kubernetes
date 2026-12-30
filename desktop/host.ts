@@ -72,7 +72,9 @@ async function start() {
   const changes: string[] = [],
     tools = new Set<string>();
   const activity = new Activity();
-  let dispatched = false;
+  let dispatched = false,
+    pauseUntil = 0,
+    held = false;
   const review = meta.role === "review";
   let checkingStartup =
     !review || (!!meta.remote && privateReviewPath(meta.cwd));
@@ -220,6 +222,22 @@ async function start() {
       next.label = "等待续做";
     }
 
+    if (
+      next.phase === "interrupted" ||
+      (next.phase === "idle" && (held || Date.now() < pauseUntil))
+    ) {
+      held = true;
+      pending = false;
+      pauseUntil = 0;
+      next.phase = "interrupted";
+      next.label = "已暂停";
+    } else if (
+      next.phase === "done" ||
+      (next.phase === "running" && !pauseUntil)
+    ) {
+      held = false;
+      pauseUntil = 0;
+    }
     if (next.phase !== info.phase) {
       since = Date.now();
       change(next.label);
@@ -274,11 +292,11 @@ async function start() {
         rows: term.rows,
         ready:
           (!meta.resume || session === meta.resume) &&
-          !manual &&
+          (!manual || info.phase === "interrupted") &&
           !pending &&
           !busy &&
           (info.phase === "idle" ||
-            (meta.role === "worker" && info.phase === "interrupted")) &&
+            (!review && info.phase === "interrupted")) &&
           Date.now() - since >= settleMs(),
       },
       screen:
@@ -421,39 +439,40 @@ async function start() {
       status();
       return;
     }
-    if (m.op === "pause" && meta.role === "worker") {
+    if (m.op === "pause" && !review) {
       refresh();
-      if (manual || busy || info.phase !== "running") return;
+      if ((manual && !m.local) || busy || info.phase !== "running") return;
       if (secondEsc) return;
+      pauseUntil = Date.now() + 8500;
       // Separate writes: two adjacent escape bytes can be parsed as a key sequence.
       p.write("\x1b");
-      change("远程暂停 · 已发送 Esc 1/2");
+      change("暂停 · 已发送 Esc 1/2");
       secondEsc = setTimeout(() => {
         dirty = true;
         refresh();
         secondEsc = undefined;
         change("首次 Esc 后复查 · " + info.label);
         if (
-          manual ||
+          (manual && !m.local) ||
           busy ||
           !conn?.writable ||
           !["running", "unknown"].includes(info.phase)
         ) {
-          change("远程暂停 · 状态已变化，取消第二次 Esc");
+          change("暂停 · 状态已变化，取消第二次 Esc");
           return;
         }
         p.write("\x1b");
-        change("远程暂停 · 已发送 Esc 2/2");
+        change("暂停 · 已发送 Esc 2/2");
       }, 1000);
       return;
     }
     if (m.op === "dispatch") {
       refresh();
       if (
-        manual ||
+        (manual && !m.local) ||
         (meta.resume && session !== meta.resume) ||
         (m.correction
-          ? meta.role !== "worker" || info.phase !== "interrupted"
+          ? review || info.phase !== "interrupted"
           : info.phase !== "idle") ||
         pending ||
         busy ||
@@ -468,6 +487,11 @@ async function start() {
       )
         throw Error("输入内容过长或含控制字符");
       checkingStartup = false;
+      // Do not deliver a delayed second Esc to the resumed turn.
+      clearTimeout(secondEsc);
+      secondEsc = undefined;
+      held = false;
+      pauseUntil = 0;
       pending = true;
       busy = true;
       p.write("\x1b[200~" + m.text + "\x1b[201~");
@@ -525,7 +549,10 @@ async function start() {
   else server.listen(Number(meta.pipe), "127.0.0.1");
   setInterval(() => {
     if (Date.now() - lease > 180000) stop();
-    else if (conn) status();
+    else if (conn) {
+      if (pauseUntil && Date.now() > pauseUntil) pauseUntil = 0;
+      status();
+    }
   }, 350);
 }
 start().catch((e) => {
