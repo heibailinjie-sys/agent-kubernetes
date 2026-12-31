@@ -943,6 +943,11 @@ async function terminalWindow() {
       render(state);
     }
   };
+  let redrawTimer: number | undefined;
+  function followingLiveOutput() {
+    const b = term.buffer.active;
+    return b.viewportY === b.baseY && !term.hasSelection();
+  }
   function render(s: any) {
     state = s;
     el("title").textContent = sessionTitle(s.title);
@@ -952,8 +957,7 @@ async function terminalWindow() {
     const write = s.manual && !s.closed,
       review = s.role === "review";
     document.querySelector(".compose")!.classList.toggle("inactive", !write);
-    el("redraw").hidden = !s.liveGrid;
-    (el("redraw") as HTMLButtonElement).disabled = s.closed;
+    if (s.closed) window.clearInterval(redrawTimer);
     el("mode").textContent = s.closed
       ? "已断开"
       : review
@@ -1002,8 +1006,15 @@ async function terminalWindow() {
   let buffering = true;
   const early: any[] = [];
   function receive(m: any) {
-    if (m.paint && m.cols === term.cols && m.rows === term.rows)
-      term.write(m.paint, () => term.scrollToBottom());
+    // The user may have scrolled or selected text while the frame was in flight.
+    if (
+      m.paint &&
+      !state?.closed &&
+      m.cols === term.cols &&
+      m.rows === term.rows &&
+      followingLiveOutput()
+    )
+      term.write(m.paint);
     if (m.data) term.write(m.data);
     if (m.status) render(m.status);
     if (m.diagnostic && state)
@@ -1021,7 +1032,7 @@ async function terminalWindow() {
     content.classList.add("session-view");
     el("dims").insertAdjacentHTML(
       "afterend",
-      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button><button id="redraw" title="从终端宿主重新读取当前画面，不发送按键">刷新画面</button><button id="maximize" title="最大化或还原当前会话窗口" aria-label="最大化或还原当前会话窗口">⛶ 最大化 / 还原</button></div>',
+      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button><button id="maximize" title="最大化或还原当前会话窗口" aria-label="最大化或还原当前会话窗口">⛶ 最大化 / 还原</button></div>',
     );
     const adjust = (step: number) => {
       zoom = step
@@ -1033,7 +1044,6 @@ async function terminalWindow() {
     el("smaller").onclick = () => adjust(-1);
     el("larger").onclick = () => adjust(1);
     el("autoFit").onclick = () => adjust(0);
-    el("redraw").onclick = () => input("redraw");
     if (initial.status.role !== "manual") term.options.lineHeight = 1.15;
   }
   term.resize(initial.status.cols, initial.status.rows);
@@ -1097,6 +1107,24 @@ async function terminalWindow() {
       (term.cols === initial.status.cols && term.rows === initial.status.rows))
   )
     void input("redraw");
+  if (state.liveGrid && !state.closed) {
+    const syncVisibleGrid = () => {
+      if (!document.hidden && !state.closed && followingLiveOutput())
+        void input("redraw").catch(() => {
+          /* A closed or reconnecting host may miss one tick. */
+        });
+    };
+    redrawTimer = window.setInterval(syncVisibleGrid, 10000);
+    document.addEventListener("visibilitychange", syncVisibleGrid);
+    window.addEventListener(
+      "pagehide",
+      () => {
+        window.clearInterval(redrawTimer);
+        document.removeEventListener("visibilitychange", syncVisibleGrid);
+      },
+      { once: true },
+    );
+  }
   el("toggle").onclick = () => input("mode", { manual: !state.manual });
   el("esc").onclick = () => key("\x1b");
   el("end").onclick = async () => {
