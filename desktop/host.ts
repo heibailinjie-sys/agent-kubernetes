@@ -1,3 +1,4 @@
+import { displayGrid } from "./display";
 import { ScreenRecorder, Transcript, sessionFromScreen } from "./history";
 import { remoteTerminal, Remote } from "./remote";
 import {
@@ -348,6 +349,7 @@ async function start() {
       status: {
         ...info,
         startupProtocol: 4,
+        liveGrid: !review,
         archiveError,
         session,
         manual,
@@ -450,20 +452,29 @@ async function start() {
       if (!frozen) term.write(data, () => (dirty = true));
       return;
     }
-    history = (history + data).slice(-2000000);
     term.write(data, () => {
+      // Keep deltas and requested screen copies in parser order.
+      history = (history + data).slice(-2000000);
+      send({ data });
       dirty = true;
       if (linuxWorker && pending && submitted && !manual) {
         const label = editorText(screen());
         if (/^\[Pasted text #\d+\]$/.test(label)) pasteLabel = label;
       }
     });
-    send({ data });
   });
   function input(m: any) {
     lease = Date.now();
     if (stopping || m.op === "ping") return;
     if (m.op === "stop") return stop();
+    if (m.op === "redraw" && !review) {
+      const viewer = conn;
+      term.write("", () => {
+        if (viewer === conn && !finished && !stopping)
+          send({ paint: displayGrid(term), cols: term.cols, rows: term.rows });
+      });
+      return;
+    }
     if (
       m.op === "capture" &&
       meta.role === "worker" &&

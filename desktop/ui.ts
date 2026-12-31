@@ -952,6 +952,8 @@ async function terminalWindow() {
     const write = s.manual && !s.closed,
       review = s.role === "review";
     document.querySelector(".compose")!.classList.toggle("inactive", !write);
+    el("redraw").hidden = !s.liveGrid;
+    (el("redraw") as HTMLButtonElement).disabled = s.closed;
     el("mode").textContent = s.closed
       ? "已断开"
       : review
@@ -1000,6 +1002,8 @@ async function terminalWindow() {
   let buffering = true;
   const early: any[] = [];
   function receive(m: any) {
+    if (m.paint && m.cols === term.cols && m.rows === term.rows)
+      term.write(m.paint, () => term.scrollToBottom());
     if (m.data) term.write(m.data);
     if (m.status) render(m.status);
     if (m.diagnostic && state)
@@ -1017,7 +1021,7 @@ async function terminalWindow() {
     content.classList.add("session-view");
     el("dims").insertAdjacentHTML(
       "afterend",
-      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button><button id="maximize" title="最大化或还原当前会话窗口" aria-label="最大化或还原当前会话窗口">⛶ 最大化 / 还原</button></div>',
+      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button><button id="redraw" title="从终端宿主重新读取当前画面，不发送按键">刷新画面</button><button id="maximize" title="最大化或还原当前会话窗口" aria-label="最大化或还原当前会话窗口">⛶ 最大化 / 还原</button></div>',
     );
     const adjust = (step: number) => {
       zoom = step
@@ -1029,6 +1033,7 @@ async function terminalWindow() {
     el("smaller").onclick = () => adjust(-1);
     el("larger").onclick = () => adjust(1);
     el("autoFit").onclick = () => adjust(0);
+    el("redraw").onclick = () => input("redraw");
     if (initial.status.role !== "manual") term.options.lineHeight = 1.15;
   }
   term.resize(initial.status.cols, initial.status.rows);
@@ -1061,8 +1066,17 @@ async function terminalWindow() {
       term.element.style.width = grid.offsetWidth + 18 + "px";
     } else {
       term.options.fontSize = zoom ?? 16;
+      const { cols, rows } = term;
       fit.fit();
-      if (!state.closed) input("resize", { cols: term.cols, rows: term.rows });
+      // Match the host's limits even on very small or ultra-wide displays.
+      term.resize(
+        Math.min(400, Math.max(40, term.cols)),
+        Math.min(150, Math.max(12, term.rows)),
+      );
+      if (!state.closed && (cols !== term.cols || rows !== term.rows)) {
+        void input("resize", { cols: term.cols, rows: term.rows });
+        if (state.liveGrid) void input("redraw");
+      }
     }
     {
       el("point").textContent = term.options.fontSize + " px";
@@ -1076,6 +1090,13 @@ async function terminalWindow() {
   }
   new ResizeObserver(fitTerm).observe(el("screen"));
   fitTerm();
+  if (
+    state.liveGrid &&
+    !state.closed &&
+    (state.role !== "manual" ||
+      (term.cols === initial.status.cols && term.rows === initial.status.rows))
+  )
+    void input("redraw");
   el("toggle").onclick = () => input("mode", { manual: !state.manual });
   el("esc").onclick = () => key("\x1b");
   el("end").onclick = async () => {

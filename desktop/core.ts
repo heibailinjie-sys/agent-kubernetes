@@ -430,6 +430,7 @@ export type Meta = {
 };
 export type Status = ReturnType<typeof identify> & {
   manual: boolean;
+  liveGrid?: boolean;
   pid: number;
   tools: string[];
   session?: string;

@@ -3646,3 +3646,92 @@ test("Bypass 真折行保留兼容性，额外内容、正文修改和缺失选�
     assert.equal(bypassCheck(f, [f.join("")]).action, undefined);
   }
 });
+
+import { displayGrid } from "./display";
+test("长会话尾部缺失输入框和侧栏时，重建 142×42 画面、颜色、光标和后续增量", async () => {
+  const host = new Terminal({ cols: 142, rows: 42, allowProposedApi: true });
+  const view = new Terminal({ cols: 142, rows: 42, allowProposedApi: true });
+  const write = (term: Terminal, data: string) =>
+    new Promise<void>((r) => term.write(data, r));
+  const row = (term: Terminal, i: number) =>
+    term.buffer.active.getLine(term.buffer.active.baseY + i - 1)!;
+  try {
+    const initial =
+      "\x1b[?1049h\x1b[?2004h\x1b[1;108H\x1b[1;38;2;12;34;56mOverview\x1b[0m\x1b[5;108HStats\x1b[37;1H│ > 补充指令（Enter 排队等待发送）...\x1b[42;1HInterrupt esc";
+    const tail =
+      "\x1b[4;3H" + "x".repeat(80) + "\x1b[33;2HRunning...\x1b[37;6H";
+    await write(host, initial + tail);
+    await write(view, tail);
+    assert.equal(row(view, 37).translateToString(true), "");
+    let replies = 0;
+    view.onData(() => replies++);
+    for (let i = 0; i < 2; i++) {
+      await write(view, displayGrid(host));
+      for (let j = 1; j <= 42; j++)
+        assert.equal(
+          row(view, j).translateToString(true),
+          row(host, j).translateToString(true),
+        );
+      assert.equal(view.buffer.active.type, "alternate");
+      assert.equal(view.buffer.active.cursorX, 5);
+      assert.equal(view.buffer.active.cursorY, 36);
+      assert.equal(row(view, 1).getCell(107)!.getFgColor(), 0x0c2238);
+      assert.ok(row(view, 1).getCell(107)!.isBold());
+      assert.ok(view.modes.bracketedPasteMode);
+    }
+    await write(view, "A");
+    assert.equal(row(view, 37).getCell(5)!.getChars(), "A");
+    assert.equal(replies, 0);
+  } finally {
+    host.dispose();
+    view.dispose();
+  }
+});
+
+test(
+  "超出 200 万字符后重连可取回当前画面，不按键、不重启、不污染回放",
+  { skip: process.platform === "win32", timeout: 22000 },
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ak-redraw-")),
+      entry = join(dir, "fixture");
+    const meta = metadata("manual", 0, "grid", dir);
+    const a = new Agent(meta, () => {});
+    const frames: string[] = [];
+    const b = new Agent(meta, (m) => {
+      if (m.paint) frames.push(m.paint);
+    });
+    writeFileSync(
+      entry,
+      `#!/usr/bin/env node
+ process.stdin.setRawMode(true);
+ process.stdin.on("data",()=>process.stdout.write("unexpected-input"));
+ process.stdout.write("\\x1b[1;108HOverview\\x1b[37;1Horiginal-input");
+ process.stdout.write(("\\x1b[4;1H"+"a".repeat(85)).repeat(22200)+"\\x1b[33;2Htail-ready");
+ `,
+      { mode: 0o755 },
+    );
+    try {
+      await a.connect(entry);
+      for (let i = 0; i < 110 && !a.history.endsWith("tail-ready"); i++)
+        await sleep(100);
+      assert.ok(a.history.endsWith("tail-ready"));
+      assert.equal(a.history.length, 2000000);
+      const pid = a.state.pid;
+      a.socket?.destroy();
+      await b.connect();
+      assert.equal(b.state.pid, pid);
+      assert.ok(b.state.liveGrid);
+      assert.doesNotMatch(b.history, /original-input/);
+      b.send({ op: "redraw" });
+      for (let i = 0; i < 50 && !frames.length; i++) await sleep(60);
+      assert.equal(frames.length, 1);
+      assert.match(frames[0], /Overview/);
+      assert.match(frames[0], /original-input/);
+      assert.doesNotMatch(b.history, /unexpected-input|original-input/);
+    } finally {
+      b.stop();
+      a.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

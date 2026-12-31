@@ -786,12 +786,16 @@ function setup() {
     if (op === "snapshot")
       return {
         status: a.publicInfo(),
-        data: a.history,
+        // Do not start the renderer inside a truncated ANSI sequence.
+        data:
+          a.state.liveGrid && !a.closed && a.history.length >= 2000000
+            ? ""
+            : a.history,
         serial: a.frameSerial,
       };
     if (
       op === "input" &&
-      ["resize", "mode", "key", "prompt"].includes(arg.op)
+      ["resize", "mode", "key", "prompt", "redraw"].includes(arg.op)
     ) {
       if (a.meta.role === "review") throw Error("审查窗口仅可观察");
       a.send(arg);
