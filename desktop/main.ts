@@ -769,20 +769,10 @@ function setup() {
         );
         return;
       }
-      if (op === "maximize") {
-        if (w.isMaximized()) w.unmaximize();
-        else w.maximize();
-        return;
-      }
       throw Error("历史会话仅可查看或续做");
     }
     const a = agents.get(key);
     if (!a) throw Error("会话已结束");
-    if (op === "maximize") {
-      if (w.isMaximized()) w.unmaximize();
-      else w.maximize();
-      return;
-    }
     if (op === "snapshot")
       return {
         status: a.publicInfo(),

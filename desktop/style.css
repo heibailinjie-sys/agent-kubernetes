@@ -807,12 +807,12 @@ body:has(#guide[open]) {
   font-size: 12px;
 }
 .term-zoom button:hover, .term-zoom button[aria-pressed="true"] { background: #39517b; }
-.term-zoom #point { min-width: 36px; text-align: center; }
+.term-zoom #point { min-width: 48px; text-align: center; }
 
 .common .help-field { margin-top: 16px; max-width: 320px; }
 .term-zoom #larger, .term-zoom #smaller { font-size: 19px; font-weight: 600; min-width: 34px; }
-.term-zoom #maximize { background: #345cc4; color: white; }
-.term-zoom #maximize:hover { background: #4374ed; }
+.session-view #screen.fitted { position: relative; overflow: clip; }
+.session-view #screen.fitted > .xterm { position: absolute; top: 0; left: 0; transform-origin: top left; }
 .session-view .darkbar { flex-wrap: wrap; }
 .session-view #model { max-width: 40%; }
 

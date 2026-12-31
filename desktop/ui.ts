@@ -1028,19 +1028,65 @@ async function terminalWindow() {
   desk.frames((m) => (buffering ? early.push(m) : receive(m)));
   const initial = await req("snapshot");
   let zoom: number | undefined;
+  let scale = 1;
+  const box = el("screen");
+  const grid = box.querySelector(".xterm-screen") as HTMLElement;
+  const terminal = term.element as HTMLElement;
+  // xterm computes mouse cells from unscaled cell dimensions. Map screen
+  // coordinates back into the grid, including a drag ending outside it.
+  let dragging = false;
+  function mapMouse(e: MouseEvent) {
+    const inside = grid.contains(e.target as Node);
+    if (e.type === "mousedown") dragging = inside;
+    const active = inside || dragging;
+    if (e.type === "mouseup") dragging = false;
+    if (!active || scale === 1) return;
+    const r = grid.getBoundingClientRect();
+    Object.defineProperties(e, {
+      clientX: {
+        value: r.left + (e.clientX - r.left) / scale,
+        configurable: true,
+      },
+      clientY: {
+        value: r.top + (e.clientY - r.top) / scale,
+        configurable: true,
+      },
+    });
+  }
+  for (const event of [
+    "mousedown",
+    "mousemove",
+    "mouseup",
+    "click",
+    "dblclick",
+    "contextmenu",
+    "wheel",
+  ] as const)
+    window.addEventListener(event, mapMouse, true);
+  window.addEventListener("blur", () => {
+    dragging = false;
+  });
   {
     content.classList.add("session-view");
     el("dims").insertAdjacentHTML(
       "afterend",
-      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button><button id="maximize" title="最大化或还原当前会话窗口" aria-label="最大化或还原当前会话窗口">⛶ 最大化 / 还原</button></div>',
+      '<div class="term-zoom"><button id="smaller" aria-label="缩小终端字号">−</button><span id="point"></span><button id="larger" aria-label="放大终端字号">+</button><button id="autoFit">适应窗口</button></div>',
     );
     const adjust = (step: number) => {
+      const current = term.options.fontSize * scale;
       zoom = step
-        ? Math.max(8, Math.min(28, term.options.fontSize + step))
+        ? Math.max(
+            8,
+            Math.min(
+              28,
+              (step > 0
+                ? Math.floor(current + 0.001)
+                : Math.ceil(current - 0.001)) + step,
+            ),
+          )
         : undefined;
       fitTerm();
     };
-    el("maximize").onclick = () => req("maximize");
     el("smaller").onclick = () => adjust(-1);
     el("larger").onclick = () => adjust(1);
     el("autoFit").onclick = () => adjust(0);
@@ -1054,26 +1100,31 @@ async function terminalWindow() {
     if (state.manual && !state.closed) key(text);
   });
   function fitTerm() {
+    if (!box.clientWidth || !box.clientHeight) return;
+    const auto = zoom === undefined;
+    box.classList.toggle("fitted", auto);
+    const scrollbar = 14; // xterm 6 default, also reserved by FitAddon
+    scale = 1;
+    terminal.style.transform = "";
+    terminal.style.width = "";
+    const width = () =>
+      (parseFloat(grid.style.width) || grid.offsetWidth) + scrollbar;
+    const height = () => parseFloat(grid.style.height) || grid.offsetHeight;
     if (state.role !== "manual") {
-      // Keep the PTY grid unchanged so viewing cannot reflow the agent's prompts.
-      const box = el("screen");
-      const grid = box.querySelector(".xterm-screen") as HTMLElement;
-      if (zoom === undefined) {
+      // Pick a native font close to the target, then fit the remaining
+      // fraction uniformly without ever resizing the execution PTY.
+      if (auto) {
         let lo = 8,
-          hi = 24;
+          hi = 28;
         while (lo < hi) {
           const size = Math.ceil((lo + hi) / 2);
           term.options.fontSize = size;
-          if (
-            grid.offsetWidth + 18 <= box.clientWidth &&
-            grid.offsetHeight <= box.clientHeight
-          )
+          if (width() <= box.clientWidth && height() <= box.clientHeight)
             lo = size;
           else hi = size - 1;
         }
         term.options.fontSize = lo;
       } else term.options.fontSize = zoom;
-      term.element.style.width = grid.offsetWidth + 18 + "px";
     } else {
       term.options.fontSize = zoom ?? 16;
       const { cols, rows } = term;
@@ -1088,14 +1139,28 @@ async function terminalWindow() {
         if (state.liveGrid) void input("redraw");
       }
     }
-    {
-      el("point").textContent = term.options.fontSize + " px";
-      (el("smaller") as HTMLButtonElement).disabled =
-        term.options.fontSize <= 8;
-      (el("larger") as HTMLButtonElement).disabled =
-        term.options.fontSize >= 28;
-      el("autoFit").setAttribute("aria-pressed", String(zoom === undefined));
+    const w = width(),
+      h = height();
+    if (!h || w <= scrollbar) return;
+    terminal.style.width = w + "px";
+    if (auto) {
+      const x = box.clientWidth,
+        y = box.clientHeight;
+      scale = Math.min(x / w, y / h);
+      terminal.style.transform =
+        "translate(" +
+        (x - w * scale) / 2 +
+        "px, " +
+        (y - h * scale) / 2 +
+        "px) scale(" +
+        scale +
+        ")";
     }
+    const point = Math.round(term.options.fontSize * scale * 10) / 10;
+    el("point").textContent = point + " px";
+    (el("smaller") as HTMLButtonElement).disabled = point <= 8;
+    (el("larger") as HTMLButtonElement).disabled = point >= 28;
+    el("autoFit").setAttribute("aria-pressed", String(auto));
     el("dims").textContent = term.cols + " × " + term.rows;
   }
   new ResizeObserver(fitTerm).observe(el("screen"));
@@ -1217,7 +1282,7 @@ else
 async function historyWindow() {
   content.classList.add("session-view");
   content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 id="title" class="cut">历史会话</h2><small id="pid"></small></div><span class="push pill">只读回看</span></header>
-  <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span>历史终端输出</span><div class="push term-zoom"><button id="smaller">−</button><span id="point"></span><button id="larger">+</button><button id="maximize">⛶ 最大化 / 还原</button></div></div>
+  <div class="termgrid"><section class="panel terminal"><div class="row darkbar"><span>历史终端输出</span><div class="push term-zoom"><button id="smaller">−</button><span id="point"></span><button id="larger">+</button></div></div>
   <pre tabindex="0" class="transcript" id="screen">正在读取…</pre>
   <div class="row note" id="archivePages"><button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button><label class="check"><input type="checkbox" id="wrapLines">自动换行</label></div></section>
   <aside class="panel"><div class="block"><h2>会话控制</h2><button class="primary" id="resume" disabled>人工续做</button><p class="wrap" id="why"></p></div><div class="block"><h2>会话信息</h2><p id="time" class="wrap"></p><small>工作目录</small><p class="wrap" id="cwd"></p><small>会话 ID</small><p class="wrap" id="sid"></p></div></aside></div>`;
@@ -1234,7 +1299,6 @@ async function historyWindow() {
   resize(0);
   el("smaller").onclick = () => resize(-1);
   el("larger").onclick = () => resize(1);
-  el("maximize").onclick = () => req("maximize");
   const offsets = [0];
   let page = 0;
   async function show(index: number) {
