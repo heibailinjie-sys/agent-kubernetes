@@ -3735,3 +3735,200 @@ test(
     }
   },
 );
+
+import { runInNewContext } from "node:vm";
+test("历史着色保留原始文字和列宽，分页替换，不解析日志中的 HTML", async () => {
+  const pages = [
+    "\uFEFF[agent] #150 · 测试\r\n[2026-12-31T00:00:01.000Z] 已暂停\n\n   ▾ ✦ TaskOutput (demo)   1m 39s  \n  ▸ Thought: 示例\n ↑ 用户输入\n\t原样输出 <img src=x onerror=alert(1)>\n",
+    "ERROR: <script>demo</script>\n[2026-12-31T00:00:02.000Z] 已完成\n中文  123\tend",
+  ];
+  type Part = string | { className: string; textContent: string };
+  let parts: Part[] = [];
+  const elements: Record<string, any> = {};
+  function get(id: string) {
+    return (elements[id] ??= {
+      style: {},
+      classList: { add() {}, toggle() {} },
+      replaceChildren(f: { items: Part[] }) {
+        parts = f.items;
+      },
+    });
+  }
+  runInNewContext(readTranscript(join(__dirname, "ui.js"), "utf8"), {
+    location: { hash: "#history:demo" },
+    window: {},
+    document: {
+      getElementById: get,
+      createElement: (tag: string) => {
+        assert.equal(tag, "span");
+        return {};
+      },
+      createDocumentFragment: () => ({
+        items: [] as Part[],
+        append(p: Part) {
+          this.items.push(p);
+        },
+      }),
+    },
+    desk: {
+      request: async (op: string, n: number) =>
+        op === "archiveInfo"
+          ? { role: "worker", title: "sample", created: 0 }
+          : {
+              text: pages[n],
+              raw: n ? undefined : "原始内容",
+              next: n ? null : 1,
+            },
+    },
+  });
+  await sleep(0);
+  const visible = () =>
+    parts.map((p) => (typeof p === "string" ? p : p.textContent)).join("");
+  const colors = () =>
+    parts
+      .map((p) => (typeof p === "string" ? "" : p.className))
+      .filter(Boolean);
+  assert.equal(visible(), pages[0]);
+  assert.deepEqual(colors(), [
+    "log-state",
+    "log-time",
+    "log-warn",
+    "log-tool",
+    "log-time",
+    "log-thought",
+    "log-prompt",
+  ]);
+  assert.equal(get("rawChoice").hidden, false);
+  get("rawLines").checked = true;
+  get("rawLines").onchange();
+  assert.equal(visible(), "原始内容");
+  get("rawLines").checked = false;
+  get("rawLines").onchange();
+  assert.equal(visible(), pages[0]);
+  await get("next").onclick();
+  assert.equal(visible(), pages[1]);
+  assert.equal(get("rawChoice").hidden, true);
+  assert.deepEqual(colors(), ["log-error", "log-time", "log-ok"]);
+  await get("prev").onclick();
+  assert.equal(visible(), pages[0]);
+});
+
+import { compactRedraws } from "./redraw";
+test("新历史合并标题、逐字回复和 Markdown 符号，不合并命令、数字或不同条目", () => {
+  const source = [
+    "   ▸ Thought: Inspect the",
+    "",
+    "   Inspect the",
+    "   ▸ Thought: Inspect the file",
+    "",
+    "   Inspect the file before processing.",
+    "   ▸ Thought: Inspect the file…",
+    "",
+    "   Inspect the file before processing. Results ready.",
+    " 核验完成，写入",
+    " 核验完成，写入 result.md。",
+    " ###",
+    " 状态核对（",
+    " 状态核对（时间汇总）",
+    " - 只",
+    " - 只读读取",
+    " - 只读读取记录",
+    " 完整记录已写入 `/",
+    " 完整记录已写入 `/demo",
+    " 完整记录已写入 /demo/sample。",
+    " - 设备 1",
+    " - 设备 10",
+    " - 卡 0：空闲",
+    " - 卡 1：空闲",
+    "   123",
+    "   1234",
+    "   结果",
+    "   结果列表",
+    "   ▸ ✦ Write (out)",
+    "   ▸ ✦ Write (out)",
+    " 已完成",
+    " 已完成",
+  ].join("\n");
+  const compact = compactRedraws(source);
+  assert.equal(
+    compact,
+    [
+      "   ▸ Thought: Inspect the file before processing. Results ready.",
+      " 核验完成，写入 result.md。",
+      " ### 状态核对（时间汇总）",
+      " - 只读读取记录",
+      " 完整记录已写入 /demo/sample。",
+      " - 设备 1",
+      " - 设备 10",
+      " - 卡 0：空闲",
+      " - 卡 1：空闲",
+      "   123",
+      "   1234",
+      "   结果",
+      "   结果列表",
+      "   ▸ ✦ Write (out)",
+      "   ▸ ✦ Write (out)",
+      " 已完成",
+      " 已完成",
+    ].join("\n"),
+  );
+});
+test("新历史合并 Markdown 表头、变宽表格和局部补绘，保留冲突行和截断表格", () => {
+  const table = (w: number, ...body: string[]) =>
+    [
+      " ┌" + "─".repeat(w) + "┬──┬──┐",
+      " │时间│设备│说明│",
+      " ├──┼──┼──┤",
+      ...body,
+      " └──┴──┴──┘",
+    ].join("\n");
+  const a = " │12:01│无│忙│",
+    b = " │12:02│无│忙│",
+    c = " │12:03│A│空闲│";
+  const final = table(7, a, b, c);
+  const pages = [
+    " | 时间",
+    " | 时间 | 设备 | 说明 |",
+    " |---|---|---|",
+    table(3, " │ │ │ │"),
+    table(4, " │12:01│无│ │"),
+    table(4, a),
+    " ├──┼──┼──┤",
+    " │12:0│ │ │",
+    b,
+    " │12:│ │ │",
+    table(6, a, b, " │12:03│A│ │"),
+    c,
+    final,
+  ];
+  assert.equal(compactRedraws(pages.join("\n")), final);
+  assert.equal(compactRedraws(table(7, a) + "\n" + final), final);
+  for (const old of [
+    table(3, " │12:01│A│忙│"),
+    table(4, " │11:59│无│忙│"),
+    table(5, a, a),
+    table(5, " │12:01│1│ │"),
+    final,
+  ]) {
+    const both = old + "\n" + final;
+    assert.equal(compactRedraws(both), both);
+  }
+  const partial = table(4, a) + "\n" + final.slice(0, -3);
+  assert.equal(compactRedraws(partial), partial);
+});
+test("新归档按页显示合并文本，原文和原始 TXT 均保留", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ak-redraw-history-"));
+  try {
+    const m = metadata("worker", 1, "history", dir),
+      journal = new Transcript(dir, m);
+    journal.rows([" 核验结", " 核验结果完整。"]);
+    journal.finish(true);
+    const before = readTranscript(historyPath(dir, m.id), "utf8");
+    const page = await historyPage(dir, m.id, 0);
+    assert.equal(page.raw, before);
+    assert.equal(page.text, before.replace(" 核验结\n", ""));
+    assert.equal(readTranscript(historyPath(dir, m.id), "utf8"), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

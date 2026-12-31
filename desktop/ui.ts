@@ -1279,6 +1279,92 @@ else
     () => desk.sessionReady(false),
   );
 
+// Archive content is untrusted terminal text. Keep every character, including
+// whitespace and page fragments, and never interpret the transcript as HTML.
+function paintTranscript(screen: HTMLElement, text: string) {
+  const page = document.createDocumentFragment();
+  let offset = 0;
+  function tint(start: number, end: number, tone: string) {
+    if (end <= start) return;
+    if (start > offset) page.append(text.slice(offset, start));
+    const span = document.createElement("span");
+    span.className = "log-" + tone;
+    span.textContent = text.slice(start, end);
+    page.append(span);
+    offset = end;
+  }
+  for (const row of text.matchAll(/[^\r\n]+/g)) {
+    const line = row[0],
+      start = row.index!,
+      end = start + line.length;
+    const stamp = line.match(
+      /^\s*\[?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\]?/,
+    );
+    const from = start + (stamp?.[0].length ?? 0);
+    if (stamp) tint(start, from, "time");
+    const body = line.slice(from - start);
+    if (!body.trim()) continue;
+    if (stamp) {
+      const tone = /失败|异常|错误|超时|拒绝|故障/.test(body)
+        ? "error"
+        : /暂停|未确认|等待|重试|接管|排队|停止/.test(body)
+          ? "warn"
+          : /已完成|已退出|成功|已恢复|已确认/.test(body)
+            ? "ok"
+            : "state";
+      if (!/^ · (?:[A-Za-z]:[\\/]|\/)/.test(body)) tint(from, end, tone);
+      continue;
+    }
+    if (/^\s*(?:\[SESSION |续自 )/.test(body)) {
+      tint(start, end, "time");
+      continue;
+    }
+    const thought = body.match(/^[\s▸▾✧✦]*(?:Thought|思考)[:：]/i);
+    if (thought) {
+      tint(start, start + thought[0].length, "thought");
+      continue;
+    }
+    const tool = body.match(
+      /^\s*(?:[▾▸]\s*)?[✧✦]\s*[\w.-]+|^\s*[▾▸→]\s*[A-Za-z][\w.-]*(?=\s*\()/,
+    );
+    if (tool) {
+      const nameEnd = start + tool[0].length;
+      tint(start, nameEnd, "tool");
+      const time = body
+        .slice(-90)
+        .match(
+          /\s+(?:(?:\d+h\s+)?(?:\d+m\s+)?\d+(?:\.\d+)?m?s|--)(?:\s+\[(?:Expand|Collapse) Ctrl\+O\])?\s*$/i,
+        );
+      if (time && end - time[0].length >= nameEnd)
+        tint(end - time[0].length, end, "time");
+      continue;
+    }
+    if (/^\s*(?:[↑┃]|[>$❯]\s)/.test(body)) tint(start, end, "prompt");
+    else if (
+      /^\s*(?:✖|✗|❌|\[?(?:error|fatal|panic|failed|failure|exception|traceback|[a-z]+Error)\b|错误|失败|异常|执行失败|命令失败|退出码[ ：:]+[1-9])/i.test(
+        body,
+      )
+    )
+      tint(start, end, "error");
+    else if (
+      /^\s*(?:⚠|\[?warn(?:ing)?\b|警告|排队中|⊘ Interrupted|已暂停|超时|重试)/i.test(
+        body,
+      )
+    )
+      tint(start, end, "warn");
+    else if (
+      /^\s*(?:✓|✔|✅|❖ Worked for|\[?(?:success|passed)\b|已完成|已成功)/i.test(
+        body,
+      )
+    )
+      tint(start, end, "ok");
+    else if (/^\s*(?:#{1,4}\s|\[.+?\]\s+#\d+\s+·)/.test(body))
+      tint(start, end, "state");
+  }
+  if (offset < text.length) page.append(text.slice(offset));
+  screen.replaceChildren(page);
+}
+
 async function historyWindow() {
   content.classList.add("session-view");
   content.innerHTML = `<header><span class="mark">${icon("terminal", 22)}</span><div class="slim"><h2 id="title" class="cut">历史会话</h2><small id="pid"></small></div><span class="push pill">只读回看</span></header>
@@ -1299,13 +1385,21 @@ async function historyWindow() {
   resize(0);
   el("smaller").onclick = () => resize(-1);
   el("larger").onclick = () => resize(1);
+  const raw = el("rawLines") as HTMLInputElement;
   const offsets = [0];
   let page = 0;
   async function show(index: number) {
     button("prev").disabled = button("next").disabled = true;
     try {
       const data = await req("archivePage", offsets[index]);
-      screen.textContent = data.text || "没有终端输出";
+      el("rawChoice").hidden = data.raw === undefined;
+      const paint = () =>
+        paintTranscript(
+          screen,
+          (raw.checked ? (data.raw ?? data.text) : data.text) || "没有终端输出",
+        );
+      raw.onchange = paint;
+      paint();
       screen.scrollTop = 0;
       page = index;
       el("page").textContent = "第 " + (index + 1) + " 页";

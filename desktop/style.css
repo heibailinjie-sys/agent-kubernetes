@@ -821,6 +821,16 @@ body:has(#guide[open]) {
 #pause[hidden]{display:none}
 #screen.transcript.wrapped{white-space:pre-wrap;overflow-wrap:anywhere}
 #screen.transcript{white-space:pre;min-width:0;color:#e1e9f8;font:15px/1.55 Consolas,monospace;overflow:auto;user-select:text;margin:0;}
+#screen.transcript { padding: 12px 16px; tab-size: 8; }
+.transcript .log-time { color: #98abc8; }
+.transcript .log-state { color: #8bbfff; }
+.transcript .log-prompt { color: #acd3ff; }
+.transcript .log-tool { color: #61dfeb; }
+.transcript .log-thought { color: #c8abff; }
+.transcript .log-ok { color: #74e3b0; }
+.transcript .log-warn { color: #ffce79; }
+.transcript .log-error { color: #ff9da9; background: #412332; }
+.transcript ::selection { color: #fff; background: #32559a; }
 #archivePages {gap:8px}
 
 .item { position: relative; }

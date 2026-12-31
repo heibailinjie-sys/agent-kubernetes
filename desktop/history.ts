@@ -1,3 +1,4 @@
+import { compactRedraws } from "./redraw";
 import {
   closeSync,
   writeSync,
@@ -103,7 +104,7 @@ export class Transcript {
       repo,
     } = m;
     this.info = {
-      format: 5,
+      format: 6,
       id,
       profile,
       role,
@@ -365,6 +366,14 @@ export async function historyPage(dir: string, id: string, offset: number) {
     let end = Math.min(buffer.length - 1, bytesRead);
     while (end < bytesRead && end > 0 && (buffer[end] & 192) === 128) end--;
     const page = buffer.toString("utf8", 0, end);
+    if (record.format === 6) {
+      const compact = compactRedraws(page);
+      return {
+        text: compact,
+        raw: compact === page ? undefined : page,
+        next: offset + end < size && end ? offset + end : null,
+      };
+    }
     return {
       text:
         record.format === 5
